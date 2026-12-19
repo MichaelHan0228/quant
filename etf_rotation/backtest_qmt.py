@@ -20,7 +20,8 @@ from report import print_metrics
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data_qmt")
 
-POOL = ["512890", "159949", "513100", "518880", "159985"]
+POOL = ["512890", "159949", "513100", "518880", "159985", "511090"]
+CORE5 = ["512890", "159949", "513100", "518880", "159985"]
 BOND = "511010"
 START = "2014-01-01"
 
@@ -48,10 +49,10 @@ def main():
     print("计算因子...")
     fm = factor_matrices(panel, dates, params)
 
-    # 方案A：国债替补 —— 5 只标的未全部就绪期间，511010 参与轮动；
-    # 满池后在横截面 Z-Score 之前就剔除 511010，避免其拉偏 5 池均值/标准差（与 signal_qmt.py 对齐）
+    # 方案A：国债替补 —— 原 5 只核心标的未全部就绪期间，511010 参与轮动；
+    # 5 只就绪后在横截面 Z-Score 之前就剔除 511010（与 signal_qmt.py 对齐），511090 上市过 warmup 后动态加入
     fm_a = fm.copy()
-    full_ready = fm_a["bias"][POOL].notna().all(axis=1)
+    full_ready = fm_a["bias"][CORE5].notna().all(axis=1)
     first_full = full_ready[full_ready].index[0]
     for fac in ("bias", "slope", "eff"):
         fm_a.loc[full_ready, (fac, BOND)] = np.nan

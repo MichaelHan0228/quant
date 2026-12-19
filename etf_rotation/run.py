@@ -15,7 +15,7 @@
   --threshold T      调仓阈值（默认 1.5）
   --weights A,B,C    三因子权重（默认 0.3,0.3,0.4；4个值时追加量能因子）
   --window N         三因子统一窗口（默认 25）
-  --codes C1,C2,...  标的池（默认 512890,159949,513100,518880,159985,511260）
+  --codes C1,C2,...  标的池（默认 512890,159949,513100,518880,159985,511090）
 
 示例：
   python run.py backtest                          # 默认最优配置
@@ -80,8 +80,8 @@ def _parse_args(argv):
     p.add_argument("--commission", type=float, default=0.0001,
                    help="单边综合成本（佣金+滑点，默认万1；滑点敏感性测试调它）")
     p.add_argument("--window", type=int, default=25)
-    p.add_argument("--codes", default="512890,159949,513100,518880,159985,511260",
-                   help="逗号分隔标的池，默认6只跨资产池（含十年国债）")
+    p.add_argument("--codes", default="512890,159949,513100,518880,159985,511090",
+                   help="逗号分隔标的池，默认6只跨资产池（含30年国债）")
     p.add_argument("--start", default="2019-01-01",
                    help="回测起点（动态池：标的未上市则当年不参与轮动）")
     return p.parse_args(argv)

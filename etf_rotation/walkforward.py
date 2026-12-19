@@ -24,7 +24,8 @@ from factors import Params, composite_scores, factor_matrices
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data_qmt")
 
-POOL = ["512890", "159949", "513100", "518880", "159985"]
+POOL = ["512890", "159949", "513100", "518880", "159985", "511090"]
+CORE5 = ["512890", "159949", "513100", "518880", "159985"]
 BOND = "511010"
 TRAIN_START = "2014-01-01"
 OOS_YEARS = list(range(2019, 2027))   # 2026 为部分年（数据至 2026-08-12）
@@ -73,7 +74,7 @@ def main():
 
     def masked_scores(window, weights):
         fm = fm_cache[window].copy()
-        full = fm["bias"][POOL].notna().all(axis=1)
+        full = fm["bias"][CORE5].notna().all(axis=1)
         for fac in ("bias", "slope", "eff"):
             fm.loc[full, (fac, BOND)] = np.nan
         return composite_scores(fm, weights)

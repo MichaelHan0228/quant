@@ -31,13 +31,14 @@ STATE_FILE = os.path.join(BASE, "state_qmt.json")
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-# 标的池（与 data.py 默认池一致）：512890/513100/518880 沪市，159949/159985 深市
+# 标的池（与 run.py 默认池一致）：512890/513100/518880/511090 沪市，159949/159985 深市
 ETF_POOL = {
     "512890": "红利低波ETF",
     "159949": "创业板50ETF",
     "513100": "纳指ETF",
     "518880": "黄金ETF",
     "159985": "豆粕ETF",
+    "511090": "30年国债ETF",
 }
 DEFAULT_CODES = list(ETF_POOL)
 
