@@ -279,20 +279,21 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                 if hit:
                     stopped.add(c)
                     banned[c] = i + params.stop_cd
-            if stopped:
-                if params.stop_sell_all:
-                    pending = {}
-                else:
-                    # 只卖破位标的：未破位持仓保留权重，空出的仓位留现金，
-                    # 次日收盘的信号环节会按评分递补（破位标的在冷却期内被排除）
-                    pending = {c: w for c, w in holdings.items() if c not in stopped}
+        cur_holdings = holdings
+        if stopped:
+            if params.stop_sell_all:
+                pending = {}
+            else:
+                # 只卖破位标的并当日直接重算次日补位（与 signal_qmt.py 实盘一致），
+                # 破位标的已进入 banned/stopped 冷却名单，当日不会被选回
+                cur_holdings = {c: w for c, w in holdings.items() if c not in stopped}
         # ---- 收盘：计算次日信号 ----
         if pending is None:
             row = scores.loc[d].dropna()
             if len(row) >= 2:  # 动态池：当日可选标的 ≥2 才出信号
                 ma_row = ({c: bool(ma_ok.at[d, c]) for c in row.index}
                           if ma_ok is not None else {})
-                exclude = {c for c, until in banned.items() if i < until}
+                exclude = {c for c, until in banned.items() if i < until} | stopped
                 no_buy = set()
                 if premium is not None:
                     # 溢价超限的 QDII 禁止新买入（持仓不强卖，等溢价回落）
@@ -300,7 +301,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                               if c in premium.columns
                               and not pd.isna(premium[c].iat[i])
                               and premium[c].iat[i] > params.premium_limit}
-                pending = _target_weights(row, holdings, ma_row, params,
+                pending = _target_weights(row, cur_holdings, ma_row, params,
                                           exclude, no_buy)
                 if params.vol_target > 0 and pending:
                     # 组合波动率目标：策略自身近 N 日日收益年化波动超目标则按比例降仓，
@@ -333,6 +334,8 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                                         <= params.reb_band for c in pending)):
                             # 再平衡带：成分不变且偏离 ≤ band，维持现状不交易
                             pending = holdings
+            elif stopped:
+                pending = cur_holdings
         nav_idx.append(d)
         nav_val.append(nav)
 

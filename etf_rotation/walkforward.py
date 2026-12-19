@@ -72,10 +72,11 @@ def main():
         print(f"窗口 {w} 因子矩阵完成 ({time.time() - t0:.0f}s)", flush=True)
 
     def masked_scores(window, weights):
-        s = composite_scores(fm_cache[window], weights)
-        full = s[POOL].notna().all(axis=1)
-        s.loc[full, BOND] = np.nan
-        return s
+        fm = fm_cache[window].copy()
+        full = fm["bias"][POOL].notna().all(axis=1)
+        for fac in ("bias", "slope", "eff"):
+            fm.loc[full, (fac, BOND)] = np.nan
+        return composite_scores(fm, weights)
 
     def make_params(w, wt, sp):
         return Params.with_window(w, weights=wt, threshold=THRESHOLD,

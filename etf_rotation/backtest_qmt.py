@@ -47,14 +47,16 @@ def main():
 
     print("计算因子...")
     fm = factor_matrices(panel, dates, params)
-    scores = composite_scores(fm, params.weights)
 
-    # 方案A：国债替补 —— 5 只标的未全部就绪期间，511010 参与轮动
-    scores_a = scores.copy()
-    full_ready = scores_a[POOL].notna().all(axis=1)
+    # 方案A：国债替补 —— 5 只标的未全部就绪期间，511010 参与轮动；
+    # 满池后在横截面 Z-Score 之前就剔除 511010，避免其拉偏 5 池均值/标准差（与 signal_qmt.py 对齐）
+    fm_a = fm.copy()
+    full_ready = fm_a["bias"][POOL].notna().all(axis=1)
     first_full = full_ready[full_ready].index[0]
-    scores_a.loc[full_ready, BOND] = np.nan
-    print(f"\n5 只标的全部就绪日: {first_full}（次日起国债ETF退出候选池）")
+    for fac in ("bias", "slope", "eff"):
+        fm_a.loc[full_ready, (fac, BOND)] = np.nan
+    scores_a = composite_scores(fm_a, params.weights)
+    print(f"\n5 只标的全部就绪日: {first_full}（次日起国债ETF退出候选池，且不再参与5池Z-Score）")
 
     print("\n========== 方案A：国债ETF替补（2014 起） ==========")
     res_a = run_backtest(scores_a, panel, params, start=START)
@@ -66,9 +68,11 @@ def main():
     res_c = run_backtest(scores_a, panel, params_c, start=START)
     print_metrics(res_c["metrics"])
 
-    # 方案B：无替补动态池（原版逻辑，2014 起只有 2 只标的可轮）
+    # 方案B：无替补动态池（原版逻辑，2014 起只有 2 只标的可轮，同样不含 511010 参与 Z-Score）
     print("\n========== 方案B：无替补动态池（对照） ==========")
-    res_b = run_backtest(scores[POOL], panel, params, start=START)
+    fm_b = fm.loc[:, pd.IndexSlice[:, POOL]]
+    scores_b = composite_scores(fm_b, params.weights)
+    res_b = run_backtest(scores_b, panel, params, start=START)
     print_metrics(res_b["metrics"])
 
     # 净值对比图
