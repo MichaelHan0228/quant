@@ -14,6 +14,7 @@ from fetch_premium import _raw_kline, fetch_premium
 from market_data import MARKET_TZ, read_daily_csv, signal_session_issue
 from premium_data import premium_blocks, premium_history
 from signal_qmt import evaluate_signal, main as qmt_main
+from research_eval import ew6_benchmark
 from walkforward import run_oos
 
 
@@ -258,6 +259,16 @@ class ETFRegressionTests(unittest.TestCase):
         result = run_oos(score_sets, panel, choices)
         exits = result["trades"].query("action == '卖出'")
         self.assertEqual(exits[["date", "code"]].values.tolist(), [["2020-01-03", A]])
+
+    def test_ew6_benchmark_captures_cumulative_return_after_missing_bar(self):
+        dates = pd.Index(["2026-01-05", "2026-01-06", "2026-01-07"])
+        panel = {
+            A: bars([100.0, 120.0], dates.delete(1)),
+            B: bars([100.0, 100.0, 100.0], dates),
+        }
+        nav = ew6_benchmark(panel, dates[0])
+        self.assertAlmostEqual(nav.iloc[1], 1.0, places=12)
+        self.assertAlmostEqual(nav.iloc[-1], 1.10, places=12)
 
 
 if __name__ == "__main__":
