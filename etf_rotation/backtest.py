@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from factors import Params
-from market_data import session_prices
+from market_data import portfolio_vol_exposure, session_prices
 from premium_data import premium_blocks, premium_history
 
 
@@ -158,6 +158,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
     """Run one portfolio path. An optional stop schedule applies at each close."""
     dates = scores.index
     executable, opens, closes = session_prices(panel, dates)
+    asset_rets = closes.pct_change() if params.vol_target > 0 else None
     stop_schedule = stop_by_date.reindex(dates) if stop_by_date is not None else None
     ma_ok = None
     if params.cash_rule in ("ma", "ma_strict"):
@@ -340,15 +341,10 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                                           exclude, no_buy)
                 ex = 1.0
                 if params.vol_target > 0 and pending:
-                    # 组合波动率目标：策略自身近 N 日日收益年化波动超目标则按比例降仓，
-                    # 0.25 步进量化防每日抖动；只用到 T-1 日及之前的净值，无前视
-                    if len(nav_val) > params.vol_target_n:
-                        r = (pd.Series(nav_val).pct_change().dropna()
-                             .iloc[-params.vol_target_n:])
-                        realized = float(r.std()) * np.sqrt(252)
-                        if realized > 0:
-                            ex = min(1.0, params.vol_target / realized)
-                    ex = round(ex * 4) / 4.0
+                    # 满仓目标组合波动率目标：用目标持仓按 100% 满仓算近 N 日年化波动，
+                    # 消除已降仓净值压低波动的反馈环；0.25 步进量化防每日抖动，严格无前视
+                    ex, _ = portfolio_vol_exposure(
+                        asset_rets, pending, params.vol_target, params.vol_target_n, end_idx=i)
                     pending = {c: w * ex for c, w in pending.items() if w * ex > 0}
                 pending_ex = ex
                 if (params.weight_mode != "equal"

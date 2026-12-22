@@ -1,4 +1,4 @@
-"""入口（默认配置 = 6池 Top2等权 + 止损13% + 浮盈收紧20%→8% + 波动率目标20% + 阈值1.5 + 窗口25）：
+"""入口（默认配置 = 6池 Top2等权 + 止损13% + 浮盈收紧20%→8% + 满仓波动率目标25%/40日 + 阈值1.5 + 窗口25）：
   python run.py backtest [选项]            # 回测（2019至今），输出报告
   python run.py sweep                      # 参数遍历（固定网格）
   python run.py signal [持仓代码] [选项]    # 今日信号：评分排名 + 是否应调仓
@@ -32,7 +32,7 @@ import pandas as pd
 from backtest import _target_weights, run_backtest
 from data import ETF_POOL, load_panel
 from factors import Params, composite_scores, factor_matrices
-from market_data import market_now, signal_session_issue
+from market_data import market_now, portfolio_vol_exposure, session_prices, signal_session_issue
 from premium_data import MAX_AGE, QDII_CODES, premium_blocks, premium_history
 from report import print_metrics, print_trades, save_report
 from sweep import run_sweep
@@ -75,10 +75,10 @@ def _parse_args(argv):
                    help="平台止损：swing=波段锚定箱体/prevhigh=前高/volprofile=筹码分布（实验后均弃用，默认 none）")
     p.add_argument("--platform-q", type=float, default=0.5,
                    help="swing 箱体内止损位置：0=箱底 0.5=中部 1=箱顶")
-    p.add_argument("--vol-target", type=float, default=0.20,
-                   help="组合年化目标波动率（默认 0.20），超出按0.25步进降仓留现金；0=关闭")
-    p.add_argument("--vol-target-n", type=int, default=20,
-                   help="波动率回望窗口（默认 20 个交易日）")
+    p.add_argument("--vol-target", type=float, default=0.25,
+                   help="满仓目标组合年化目标波动率（默认 0.25），超出按0.25步进降仓留现金；0=关闭")
+    p.add_argument("--vol-target-n", type=int, default=40,
+                   help="波动率回望窗口（默认 40 个交易日）")
     p.add_argument("--premium-limit", type=float, default=0.0,
                    help="QDII 溢价率上限（如 0.03），超限禁新买；需先跑 fetch_premium.py")
     p.add_argument("--premium", default="",
@@ -240,29 +240,24 @@ def cmd_signal(args):
         ma_row = {c: bool(ma_ok.at[date, c]) for c in last.index}
     target = _target_weights(last, holdings, ma_row, params, no_buy=no_buy)
 
-    # 组合波动率目标（与 backtest.py 完全同口径）
+    # 满仓目标组合波动率目标（与 backtest.py / signal_qmt.py 完全同口径）
     if params.vol_target > 0 and target:
-        bt = run_backtest(scores, panel, params, start=args.start)
-        nav_prev = bt["nav"].iloc[:-1]
-        ex = 1.0
-        realized = None
-        if len(nav_prev) > params.vol_target_n:
-            r = nav_prev.pct_change().dropna().iloc[-params.vol_target_n:]
-            realized = float(r.std()) * np.sqrt(252)
-            if realized > 0:
-                ex = min(1.0, params.vol_target / realized)
-        ex = round(ex * 4) / 4.0
-        target = {c: w * ex for c, w in target.items()}
+        _, _, closes_df = session_prices(panel, dates)
+        asset_rets = closes_df.pct_change()
+        end_idx = dates.get_loc(date)
+        ex, realized = portfolio_vol_exposure(
+            asset_rets, target, params.vol_target, params.vol_target_n, end_idx=end_idx)
+        target = {c: w * ex for c, w in target.items() if w * ex > 0}
         if realized is None:
             print(f"\n波动率目标({params.vol_target:.0%}/{params.vol_target_n}日): "
                   f"历史样本不足，维持满仓 100%")
         elif ex < 1.0:
             print(f"\n⚠️ 波动率目标({params.vol_target:.0%}/{params.vol_target_n}日): "
-                  f"策略近{params.vol_target_n}日年化波动 {realized:.1%} > {params.vol_target:.0%} "
+                  f"目标组合近{params.vol_target_n}日满仓年化波动 {realized:.1%} > {params.vol_target:.0%} "
                   f"→ 目标总仓位降档至 {_fmt_pct(ex)}（现金 {_fmt_pct(1 - ex)}）")
         else:
             print(f"\n波动率目标({params.vol_target:.0%}/{params.vol_target_n}日): "
-                  f"策略近{params.vol_target_n}日年化波动 {realized:.1%} ≤ {params.vol_target:.0%} "
+                  f"目标组合近{params.vol_target_n}日满仓年化波动 {realized:.1%} ≤ {params.vol_target:.0%} "
                   f"→ 维持目标总仓位 100%")
 
     def _fmt(h):

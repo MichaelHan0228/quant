@@ -5,7 +5,7 @@
   - 三因子横截面 Z-Score 加权 + 阈值调仓 + Top-K 等权
   - 移动止损（13%）+ 浮盈收紧止损（峰值浮盈 ≥20% 收紧为 8%）
   - 交易日历精确冷却计数（5 个交易日，跨节假日不失效）
-  - 组合波动率目标（近 20 日策略年化波动 >20% 按 0.25 步进降仓留现金）
+  - 满仓组合波动率目标（目标持仓按 100% 满仓算近 40 日年化波动 >25% 按 0.25 步进降仓留现金）
   - QDII 溢价过滤（默认 >3% 禁新买，已有持仓不强卖）
 
 数据源换成本地 MiniQMT (xtquant) 前复权日线，替代腾讯接口，规避网络依赖：
@@ -14,8 +14,8 @@
           也支持 --premium 513100:0.045 手动传入当日溢价，或 --refresh-premium 自动刷新
 
 与回测版的实现说明：
-  - 因子与波动率目标模拟均用纯 numpy/pandas 实现（QMT 的 py3.13 环境无 sklearn），
-    与 factors.py / backtest.py 数学等价。
+  - 因子用纯 numpy/pandas 实现（QMT 的 py3.13 环境无 sklearn），与 factors.py 数学等价；
+    波动率目标与 backtest.py 共用 market_data.portfolio_vol_exposure，零路径依赖、零反馈环。
   - 移动止损/浮盈收紧需要持仓期峰值、入场成本价与冷却状态，持久化在
     state_qmt.json（每日收盘后传入 --holdings 运行即自动滚动更新）。
   - 本脚本只出信号、不下单；下单在 QMT 客户端手工执行。
@@ -37,8 +37,9 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import pandas as pd
 
-from market_data import (MARKET_TZ, completed_through, market_now, qmt_dates,
-                         session_prices, signal_session_issue)
+from market_data import (MARKET_TZ, completed_through, market_now,
+                         portfolio_vol_exposure, qmt_dates, session_prices,
+                         signal_session_issue)
 from premium_data import MAX_AGE, QDII_CODES, premium_blocks, premium_history
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -268,134 +269,6 @@ def active_cooldowns(banned: dict, dates: pd.Index,
     return active
 
 
-def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
-                          top_k: int, threshold: float,
-                          stop_pct: float, stop_cd: int,
-                          profit_trigger: float, profit_stop: float,
-                          vol_target: float, vol_target_n: int,
-                          premium_df: pd.DataFrame = None,
-                          premium_limit: float = 0.0) -> tuple:
-    """在最近历史窗口上按 backtest.py 同口径滚动推演策略净值，计算组合波动率目标仓位系数。
-
-    返回 (exposure, realized_vol)：
-      - exposure: 量化后的总仓位系数（0.25 步进，0.0 ~ 1.0）
-      - realized_vol: 策略近 vol_target_n 日年化实现波动率（样本不足时返回 None）
-    """
-    if vol_target <= 0:
-        return 1.0, None
-    dates = scores_df.index
-    valid = dates[scores_df.notna().sum(axis=1) >= 2]
-    if len(valid) <= vol_target_n + 1:
-        return 1.0, None
-
-    executable, opens, closes = session_prices(panel, dates)
-    start_pos = dates.searchsorted(valid[0])
-
-    holdings = {}
-    nav = 1.0
-    nav_val = []
-    pending = None
-    pending_ex = None
-    last_ex = None
-    peaks = {}
-    entry_px = {}
-    banned = {}
-    stop_pending = set()
-    last_ex_out, last_realized = 1.0, None
-
-    for i in range(start_pos, len(dates)):
-        d = dates[i]
-        if i > start_pos and holdings:
-            cash_w = max(0.0, 1.0 - sum(holdings.values()))
-            vals = {c: w * opens.at[d, c] / closes.at[dates[i - 1], c]
-                    for c, w in holdings.items()}
-            tot = cash_w + sum(vals.values())
-            nav *= tot
-            if tot > 0:
-                holdings = {c: v / tot for c, v in vals.items()}
-        if pending is not None:
-            same_names = set(pending) == set(holdings)
-            same_tier = (pending_ex is None or last_ex is None
-                         or abs(pending_ex - last_ex) < 1e-6)
-            if not (same_names and holdings and same_tier):
-                changes = {c: abs(pending.get(c, 0) - holdings.get(c, 0))
-                           for c in set(pending) | set(holdings)}
-                turnover = sum(changes.values())
-                if turnover <= 1e-9:
-                    if pending_ex is not None:
-                        last_ex = pending_ex
-                elif all(change <= 1e-9 or pd.notna(executable.at[d, c])
-                         for c, change in changes.items()):
-                    nav *= 1 - 0.0001 * turnover
-                    for c in sorted(set(pending) | set(holdings)):
-                        old, new = holdings.get(c, 0), pending.get(c, 0)
-                        if old == 0 and new > 0:
-                            peaks[c] = opens.at[d, c]
-                            entry_px[c] = opens.at[d, c]
-                        elif old > 0 and new == 0:
-                            peaks.pop(c, None)
-                            entry_px.pop(c, None)
-                            if c in stop_pending:
-                                stop_pending.remove(c)
-                                banned[c] = i + stop_cd - 1
-                    holdings = pending
-                    if pending_ex is not None:
-                        last_ex = pending_ex
-            pending = None
-            pending_ex = None
-        if holdings:
-            cash_w = max(0.0, 1.0 - sum(holdings.values()))
-            vals = {c: w * closes.at[d, c] / opens.at[d, c]
-                    for c, w in holdings.items()}
-            tot = cash_w + sum(vals.values())
-            nav *= tot
-            if tot > 0:
-                holdings = {c: v / tot for c, v in vals.items()}
-
-        stopped = stop_pending.copy()
-        if stop_pct > 0:
-            for c in holdings:
-                peaks[c] = max(peaks.get(c, closes.at[d, c]), closes.at[d, c])
-                in_profit = (profit_trigger > 0 and c in entry_px
-                             and peaks[c] / entry_px[c] - 1 >= profit_trigger)
-                stop_c = profit_stop if in_profit else stop_pct
-                if stop_c > 0 and closes.at[d, c] < peaks[c] * (1 - stop_c):
-                    stopped.add(c)
-                    stop_pending.add(c)
-
-        cur_holdings = ({c: w for c, w in holdings.items() if c not in stopped}
-                        if stopped else holdings)
-
-        row = scores_df.loc[d].dropna()
-        if len(row) >= 2:
-            exclude = {c for c, until in banned.items() if i < until} | stopped
-            no_buy = set()
-            if premium_df is not None and premium_limit > 0:
-                no_buy = premium_blocks(premium_df.iloc[i].reindex(row.index), premium_limit)
-            pending = target_weights(row, cur_holdings, top_k, threshold,
-                                     exclude, no_buy)
-            ex = 1.0
-            realized = None
-            if len(nav_val) > vol_target_n:
-                r = (pd.Series(nav_val).pct_change().dropna()
-                     .iloc[-vol_target_n:])
-                realized = float(r.std()) * np.sqrt(252)
-                if realized > 0:
-                    ex = min(1.0, vol_target / realized)
-            ex = round(ex * 4) / 4.0
-            if pending:
-                pending = {c: w * ex for c, w in pending.items() if w * ex > 0}
-            pending_ex = ex
-            last_ex_out, last_realized = ex, realized
-        elif stopped:
-            pending = cur_holdings
-            pending_ex = sum(cur_holdings.values())
-
-        nav_val.append(nav)
-
-    return last_ex_out, last_realized
-
-
 def _fmt_pct(w: float) -> str:
     pct = w * 100
     return f"{pct:.0f}%" if abs(pct - round(pct)) < 1e-6 else f"{pct:.1f}%"
@@ -484,8 +357,8 @@ def evaluate_signal(panel: dict, codes: list, state: dict,
                     stop_cd: int = 5,
                     profit_trigger: float = 0.20,
                     profit_stop: float = 0.08,
-                    vol_target: float = 0.20,
-                    vol_target_n: int = 20,
+                    vol_target: float = 0.25,
+                    vol_target_n: int = 40,
                     premium_limit: float = 0.03,
                     premium_manual: dict = None,
                     weights: tuple = (0.3, 0.3, 0.4),
@@ -623,27 +496,18 @@ def evaluate_signal(panel: dict, codes: list, state: dict,
                 prem_warnings.append(
                     f"{c} 缺少已验证可用的溢价数据，新开仓待确认")
 
-    # ---- 4. 因子评分 + 组合波动率目标 ----
+    # ---- 4. 因子评分 + 目标持仓 + 满仓组合波动率目标 ----
     scores_df = score_matrix(panel, dates, window, weights)
     scores = scores_df.loc[last_date].dropna()
     if len(scores) < 2:
         raise RuntimeError(f"有效标的不足 2 只（{list(scores.index)}），无法横截面标准化")
 
-    replay_premium = None
-    if vol_target > 0 and premium_limit > 0:
-        replay_premium, _ = premium_history(codes, dates, data_dir, estimate_history=True)
-    exposure, realized_vol = simulate_vol_exposure(
-        scores_df, panel, top_k=top_k, threshold=threshold,
-        stop_pct=stop_pct, stop_cd=stop_cd,
-        profit_trigger=profit_trigger, profit_stop=profit_stop,
-        vol_target=vol_target, vol_target_n=vol_target_n,
-        premium_df=replay_premium, premium_limit=premium_limit,
-    )
-
-    # ---- 5. 目标持仓与权重 ----
     hold_dict = {c: hold_weights[c] for c in active_holdings if c in scores.index}
     base_target = target_weights(scores, hold_dict, top_k, threshold,
                                  exclude=exclude, no_buy=no_buy)
+    _, _, closes_df = session_prices(panel, dates)
+    exposure, realized_vol = portfolio_vol_exposure(
+        closes_df.pct_change(), base_target, vol_target, vol_target_n)
     target = {c: w * exposure for c, w in base_target.items() if w * exposure > 0}
 
     # 原始持仓字典（含今日触发止损待卖出的标的，用于展示清晰调仓指令）
@@ -709,10 +573,10 @@ def main():
     ap.add_argument("--stop-cd", type=int, default=5, help="止损后冷却交易日数（按交易日历精确计数）")
     ap.add_argument("--profit-lock", default="0.20,0.08",
                     help="浮盈收紧止损 '触发收益,收紧止损'（默认 0.20,0.08；0,0=关闭）")
-    ap.add_argument("--vol-target", type=float, default=0.20,
-                    help="组合年化目标波动率（默认 0.20，超出按0.25步进降仓留现金；0=关闭）")
-    ap.add_argument("--vol-target-n", type=int, default=20,
-                    help="组合实现波动率回望交易日数（默认 20）")
+    ap.add_argument("--vol-target", type=float, default=0.25,
+                    help="满仓目标组合年化目标波动率（默认 0.25，超出按0.25步进降仓留现金；0=关闭）")
+    ap.add_argument("--vol-target-n", type=int, default=40,
+                    help="满仓目标组合实现波动率回望交易日数（默认 40）")
     ap.add_argument("--premium-limit", type=float, default=0.03,
                     help="QDII 溢价率上限（默认 0.03，超限禁新买、不强卖持仓；0=关闭）")
     ap.add_argument("--premium", default="",
@@ -837,11 +701,11 @@ def main():
                   f"历史样本不足，维持满仓 100%")
         elif ex < 1.0:
             print(f"\n⚠️ 波动率目标({args.vol_target:.0%}/{args.vol_target_n}日): "
-                  f"策略近{args.vol_target_n}日年化波动 {rv:.1%} > {args.vol_target:.0%} "
+                  f"目标组合近{args.vol_target_n}日满仓年化波动 {rv:.1%} > {args.vol_target:.0%} "
                   f"→ 目标总仓位降档至 {_fmt_pct(ex)}（现金 {_fmt_pct(1 - ex)}）")
         else:
             print(f"\n波动率目标({args.vol_target:.0%}/{args.vol_target_n}日): "
-                  f"策略近{args.vol_target_n}日年化波动 {rv:.1%} ≤ {args.vol_target:.0%} "
+                  f"目标组合近{args.vol_target_n}日满仓年化波动 {rv:.1%} ≤ {args.vol_target:.0%} "
                   f"→ 维持目标总仓位 100%")
 
     # ---- 输出调仓指令 ----

@@ -103,3 +103,32 @@ def session_prices(panel, dates):
     closes = pd.DataFrame(raw_closes).reindex(dates).combine_first(executable).ffill()
     opens = executable.combine_first(closes.shift())
     return executable, opens, closes
+
+
+def portfolio_vol_exposure(rets, target_weights, vol_target, vol_target_n, end_idx=None):
+    """Estimate unscaled full-exposure portfolio volatility and quantized exposure.
+
+    Uses the trailing `vol_target_n` daily returns of the normalized target basket
+    (100% full exposure), avoiding the deleveraging feedback loop of scaled-NAV vol.
+    Returns (exposure, realized_vol) where exposure is quantized in 0.25 steps.
+    """
+    if vol_target <= 0 or not target_weights:
+        return 1.0, None
+    pos = len(rets) - 1 if end_idx is None else int(end_idx)
+    if pos < vol_target_n:
+        return 1.0, None
+    cols = [c for c in target_weights if c in rets.columns]
+    if not cols:
+        return 1.0, None
+    w = np.array([float(target_weights[c]) for c in cols], dtype=float)
+    w_sum = w.sum()
+    if w_sum <= 0:
+        return 1.0, None
+    w = w / w_sum
+    sub = rets[cols].iloc[pos - vol_target_n + 1:pos + 1].dropna()
+    if len(sub) < max(10, vol_target_n // 2):
+        return 1.0, None
+    port_r = (sub.to_numpy() * w).sum(axis=1)
+    realized = float(pd.Series(port_r).std()) * np.sqrt(252)
+    ex = min(1.0, vol_target / realized) if realized > 0 else 1.0
+    return round(ex * 4) / 4.0, realized

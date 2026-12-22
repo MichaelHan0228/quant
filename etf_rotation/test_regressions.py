@@ -118,9 +118,12 @@ class ETFRegressionTests(unittest.TestCase):
         self.assertEqual(len(next_refresh), 3)
         self.assertEqual(next_refresh["availability_source"].tolist(), ["backfill", "backfill", "observed"])
 
-    def test_qmt_uses_replay_premium_for_vol_and_known_premium_for_orders(self):
-        dates = pd.bdate_range("2026-11-02", periods=35)
-        panel = {A: bars([100] * len(dates), dates), C: bars([100] * len(dates), dates)}
+    def test_qmt_uses_unscaled_portfolio_vol_without_feedback_and_live_premium(self):
+        dates = pd.bdate_range("2026-10-01", periods=50)
+        # Alternating +-2.4% daily moves => annualized vol ~38%, must stay at 0.75 (25%/38% -> 0.66 -> 0.75)
+        rets = np.where(np.arange(len(dates)) % 2 == 0, 1.024, 1 / 1.024)
+        px = 100.0 * np.cumprod(rets)
+        panel = {A: bars(px, dates), C: bars(px, dates)}
         scores = pd.DataFrame({A: 0, C: 1}, index=dates)
         checking_at = dates[-1].tz_localize(MARKET_TZ) + pd.Timedelta(hours=16)
         with tempfile.TemporaryDirectory() as folder:
@@ -129,17 +132,20 @@ class ETFRegressionTests(unittest.TestCase):
                           "availability_source": "backfill"}).to_csv(
                 Path(folder) / f"{C}_premium.csv", index=False
             )
-            with patch("signal_qmt.score_matrix", return_value=scores), patch(
-                "signal_qmt.simulate_vol_exposure", return_value=(1.0, .18)
-            ) as simulate:
+            with patch("signal_qmt.score_matrix", return_value=scores):
                 result = evaluate_signal(panel, list(panel), {}, top_k=1, holdings_spec="",
+                                         vol_target=0.25, vol_target_n=40,
                                          premium_manual={C: .05}, data_dir=Path(folder),
                                          decision_at=checking_at)
-            replay = simulate.call_args.kwargs["premium_df"][C]
-            self.assertEqual(replay.dropna().index.tolist(), dates[2:].tolist())
-            self.assertTrue(replay.dropna().eq(.01).all())
+            # Live manual premium blocks C, selects A; unscaled vol ~38% -> exposure 0.75
             self.assertEqual(result["no_buy"], {C})
-            self.assertEqual(result["target"], {A: 1.0})
+            self.assertEqual(result["exposure"], 0.75)
+            self.assertGreater(result["realized_vol"], 0.35)
+            self.assertEqual(result["target"], {A: 0.75})
+            # Even after 40 sessions of staying reduced, backtest does NOT bounce back to 1.0
+            bt = run_backtest(scores, panel, Params(top_k=1, vol_target=0.25, vol_target_n=40),
+                              start=dates[0].strftime("%Y-%m-%d"))
+            self.assertAlmostEqual(bt["cash"].iloc[-1], 0.25, places=2)
 
     def test_signal_session_supports_weekend_premarket_and_holidays(self):
         friday = "2026-12-18"
@@ -219,7 +225,7 @@ class ETFRegressionTests(unittest.TestCase):
                  "last_date": dates[-2].strftime("%Y-%m-%d"), "applied_exposure": .75}
         scores = pd.DataFrame({A: 1, B: -1}, index=dates)
         with patch("signal_qmt.score_matrix", return_value=scores), patch(
-            "signal_qmt.simulate_vol_exposure", return_value=(.75, .25)
+            "signal_qmt.portfolio_vol_exposure", return_value=(.75, .33)
         ):
             result = evaluate_signal(panel, list(panel), state, holdings_spec=f"{A}:.42,{B}:.39",
                                      premium_limit=0)
