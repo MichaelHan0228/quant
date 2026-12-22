@@ -24,7 +24,7 @@ from factors import Params, composite_scores, factor_matrices
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE, "data_qmt")
 
-POOL = ["512890", "159949", "513100", "518880", "159985", "511090"]
+POOL = ["512890", "159949", "513100", "518880", "159985", "511260"]
 CORE5 = ["512890", "159949", "513100", "518880", "159985"]
 BOND = "511010"
 TRAIN_START = "2014-01-01"

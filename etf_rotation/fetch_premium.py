@@ -77,7 +77,7 @@ def _split_adjust(s: pd.Series) -> pd.Series:
 
 
 def fetch_premium(code: str) -> pd.DataFrame:
-    prefix = "sh" if code.startswith("6") else "sz"
+    prefix = "sh" if code.startswith(("5", "6")) else "sz"
     px = _raw_kline(f"{prefix}{code}")
     nav = _unit_nav(code)
     df = px.merge(nav, on="date", how="inner")

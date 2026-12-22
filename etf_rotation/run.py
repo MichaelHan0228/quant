@@ -15,17 +15,19 @@
   --threshold T      调仓阈值（默认 1.5）
   --weights A,B,C    三因子权重（默认 0.3,0.3,0.4；4个值时追加量能因子）
   --window N         三因子统一窗口（默认 25）
-  --codes C1,C2,...  标的池（默认 512890,159949,513100,518880,159985,511090）
+  --codes C1,C2,...  标的池（默认 512890,159949,513100,518880,159985,511260）
 
 示例：
   python run.py backtest                          # 默认最优配置
   python run.py backtest --top-k 1 --stop 0 --atr 3.0 --codes 512890,159949,513100,518880
                                                    # k=1 进攻型配置（原版4池+3xATR）
-  python run.py signal 512890                     # 看今日信号
+  python run.py signal 512890,511260              # 传入当前持仓看今日信号（支持逗号多持仓）
 """
 import argparse
+from pathlib import Path
 import sys
 
+import numpy as np
 import pandas as pd
 
 from backtest import _target_weights, run_backtest
@@ -39,7 +41,8 @@ def _parse_args(argv):
     p = argparse.ArgumentParser(prog="run.py")
     p.add_argument("cmd", nargs="?", default="backtest",
                    choices=["backtest", "sweep", "signal"])
-    p.add_argument("holding", nargs="?", default=None, help="signal 用的当前持仓代码")
+    p.add_argument("holding", nargs="?", default=None,
+                   help="signal 用的当前持仓代码，支持逗号分隔如 512890,511260 或 512890:0.375,511260:0.375")
     p.add_argument("--top-k", type=int, default=2)
     p.add_argument("--cash-rule", default="none",
                    choices=["none", "score", "ma", "ma_strict"])
@@ -77,11 +80,13 @@ def _parse_args(argv):
                    help="波动率回望窗口（默认 20 个交易日）")
     p.add_argument("--premium-limit", type=float, default=0.0,
                    help="QDII 溢价率上限（如 0.03），超限禁新买；需先跑 fetch_premium.py")
+    p.add_argument("--premium", default="",
+                   help="signal 手动覆盖当日溢价率，如 513100:0.045（优先于 data/{code}_premium.csv）")
     p.add_argument("--commission", type=float, default=0.0001,
                    help="单边综合成本（佣金+滑点，默认万1；滑点敏感性测试调它）")
     p.add_argument("--window", type=int, default=25)
-    p.add_argument("--codes", default="512890,159949,513100,518880,159985,511090",
-                   help="逗号分隔标的池，默认6只跨资产池（含30年国债）")
+    p.add_argument("--codes", default="512890,159949,513100,518880,159985,511260",
+                   help="逗号分隔标的池，默认6只跨资产池（含十年国债）")
     p.add_argument("--start", default="2019-01-01",
                    help="回测起点（动态池：标的未上市则当年不参与轮动）")
     return p.parse_args(argv)
@@ -130,56 +135,159 @@ def cmd_backtest(args):
     save_report(result)
 
 
+def _fmt_pct(w: float) -> str:
+    pct = w * 100
+    return f"{pct:.0f}%" if abs(pct - round(pct)) < 1e-6 else f"{pct:.1f}%"
+
+
 def cmd_signal(args):
     params = _params_from(args)
     holding = args.holding
     codes = args.codes.split(",") if args.codes else None
     print("加载数据...")
     panel, dates, scores = _panel_and_scores(params, codes)
+    last_dates = {c: panel[c].index[-1] for c in panel}
+    common_last, max_last = min(last_dates.values()), max(last_dates.values())
+    if max_last > common_last:
+        behind = [c for c, dt in last_dates.items() if dt < max_last]
+        print(f"⚠️ 数据日期未对齐（{','.join(behind)} 截至 {common_last}，"
+              f"其余已至 {max_last}），已对齐至共同最新交易日 {common_last}")
+        panel = {c: df.loc[:common_last] for c, df in panel.items()}
+        dates = dates[dates <= common_last]
+        scores = scores.loc[:common_last]
     valid_rows = scores[scores.notna().sum(axis=1) >= 2]
     last = valid_rows.iloc[-1].dropna()
     date = valid_rows.index[-1]
+
+    # 解析持仓（支持逗号分隔多持仓及可选权重 '512890:0.375,511260:0.375'）
+    holdings = {}
+    if holding:
+        for item in holding.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if ":" in item:
+                c, w_str = item.split(":", 1)
+                c, w = c.strip(), float(w_str.strip())
+            else:
+                c, w = item, 1.0 / params.top_k
+            if c not in last.index:
+                print(f"\n持仓代码 {c} 不在标的池 {list(last.index)} 中")
+                return
+            holdings[c] = w
+
+    # QDII 溢价过滤（对齐 backtest.py）
+    no_buy = set()
+    prem_info = {}
+    if params.premium_limit > 0:
+        data_dir = Path(__file__).parent / "data"
+        for c in last.index:
+            f = data_dir / f"{c}_premium.csv"
+            if f.exists():
+                pdf = pd.read_csv(f, dtype={"date": str}).dropna(subset=["premium"])
+                pdf = pdf[pdf["date"] <= str(date)].sort_values("date")
+                if not pdf.empty:
+                    p_date = str(pdf["date"].iloc[-1])
+                    p_val = float(pdf["premium"].iloc[-1])
+                    prem_info[c] = (p_date, p_val)
+                    lag = int((dates[dates <= date] > p_date).sum())
+                    if lag > 3:
+                        print(f"⚠️ 溢价提醒: {c}({ETF_POOL[c][1]}) 溢价数据滞后 {lag} 个交易日"
+                              f"（截至 {p_date}，最近溢价 {p_val:.2%}），建议运行 python fetch_premium.py {c}")
+        if args.premium:
+            for item in args.premium.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                c, val = item.split(":", 1)
+                c = c.strip()
+                if c in last.index:
+                    prem_info[c] = ("manual", float(val.strip()))
+        for c, (_, p_val) in prem_info.items():
+            if p_val > params.premium_limit:
+                no_buy.add(c)
+
+    statuses = []
+    for c in last.index:
+        tags = []
+        if c in holdings:
+            tags.append("持仓")
+        if c in no_buy:
+            tags.append("溢价禁买")
+        statuses.append("/".join(tags))
+
     table = pd.DataFrame({
         "代码": last.index,
         "名称": [ETF_POOL[c][1] for c in last.index],
         "总分": last.values.round(3),
-        "最新收盘": [panel[c]["close"].loc[date] for c in last.index],
+        "最新收盘": [float(panel[c]["close"].loc[:date].iloc[-1]) for c in last.index],
+        "溢价率": [f"{prem_info[c][1]:+.2%}" if c in prem_info else "-" for c in last.index],
+        "状态": statuses,
     }).sort_values("总分", ascending=False)
     print(f"\n===== {date} 收盘评分 =====")
     print(table.to_string(index=False))
 
-    # 与回测引擎同一套逻辑：_target_weights（含过滤/阈值/top_k）
-    holdings = {}
-    if holding:
-        if holding not in last.index:
-            print(f"\n持仓代码 {holding} 不在标的池 {list(last.index)} 中")
-            return
-        holdings = {holding: 1.0 / params.top_k}
+    # 与回测引擎同一套逻辑：_target_weights（含过滤/阈值/top_k/溢价禁买）
     ma_row = {}
     if params.cash_rule in ("ma", "ma_strict"):
-        ma = panel_close = pd.DataFrame(
+        panel_close = pd.DataFrame(
             {c: df["close"] for c, df in panel.items()}).reindex(scores.index)
         ma_ok = panel_close > panel_close.rolling(params.ma_n, min_periods=1).mean()
         ma_row = {c: bool(ma_ok.at[date, c]) for c in last.index}
-    target = _target_weights(last, holdings, ma_row, params)
+    target = _target_weights(last, holdings, ma_row, params, no_buy=no_buy)
+
+    # 组合波动率目标（与 backtest.py 完全同口径）
+    if params.vol_target > 0 and target:
+        bt = run_backtest(scores, panel, params, start=args.start)
+        nav_prev = bt["nav"].iloc[:-1]
+        ex = 1.0
+        realized = None
+        if len(nav_prev) > params.vol_target_n:
+            r = nav_prev.pct_change().dropna().iloc[-params.vol_target_n:]
+            realized = float(r.std()) * np.sqrt(252)
+            if realized > 0:
+                ex = min(1.0, params.vol_target / realized)
+        ex = round(ex * 4) / 4.0
+        target = {c: w * ex for c, w in target.items()}
+        if realized is None:
+            print(f"\n波动率目标({params.vol_target:.0%}/{params.vol_target_n}日): "
+                  f"历史样本不足，维持满仓 100%")
+        elif ex < 1.0:
+            print(f"\n⚠️ 波动率目标({params.vol_target:.0%}/{params.vol_target_n}日): "
+                  f"策略近{params.vol_target_n}日年化波动 {realized:.1%} > {params.vol_target:.0%} "
+                  f"→ 目标总仓位降档至 {_fmt_pct(ex)}（现金 {_fmt_pct(1 - ex)}）")
+        else:
+            print(f"\n波动率目标({params.vol_target:.0%}/{params.vol_target_n}日): "
+                  f"策略近{params.vol_target_n}日年化波动 {realized:.1%} ≤ {params.vol_target:.0%} "
+                  f"→ 维持目标总仓位 100%")
 
     def _fmt(h):
-        return ",".join(f"{c}({ETF_POOL[c][1]})x{w:.0%}" for c, w in h.items()) or "空仓"
+        if not h:
+            return "空仓"
+        body = ",".join(f"{c}({ETF_POOL[c][1]})x{_fmt_pct(w)}" for c, w in h.items())
+        cash = 1.0 - sum(h.values())
+        return f"{body}（现金 {_fmt_pct(cash)}）" if cash > 1e-4 else body
 
     print(f"\n信号：当前持仓 [{_fmt(holdings)}] → 目标持仓 [{_fmt(target)}]")
-    diff = {c for c, w in target.items() if holdings.get(c, 0) != w} | \
-           {c for c, w in holdings.items() if target.get(c, 0) != w}
-    if not diff:
-        print("      无需调仓")
+    same_names = bool(holdings) and set(target) == set(holdings)
+    same_tier = abs(sum(target.values()) - sum(holdings.values())) < 0.05
+    if same_names and same_tier:
+        print("      无需调仓（成分与总仓位档位未变，允许持仓权重自然漂移）")
     else:
-        for c in sorted(diff):
-            old, new = holdings.get(c, 0), target.get(c, 0)
-            if new > old:
-                print(f"      买入 {c}({ETF_POOL[c][1]}) 仓位 {old:.0%}→{new:.0%}")
-            else:
-                print(f"      卖出 {c}({ETF_POOL[c][1]}) 仓位 {old:.0%}→{new:.0%}")
+        diff = [c for c in sorted(set(target) | set(holdings))
+                if abs(target.get(c, 0) - holdings.get(c, 0)) > 1e-4]
+        if not diff:
+            print("      无需调仓")
+        else:
+            for c in diff:
+                old, new = holdings.get(c, 0.0), target.get(c, 0.0)
+                action = "买入/加仓" if new > old else ("卖出/清仓" if new == 0 else "减仓")
+                print(f"      {action} {c}({ETF_POOL[c][1]}) 仓位 {_fmt_pct(old)}→{_fmt_pct(new)}")
     if not holding:
-        print("\n提示：传入当前持仓代码可精确判断调仓，如: python run.py signal 512890")
+        rec = ",".join(list(target)[:params.top_k])
+        print(f"\n提示：传入当前持仓代码可精确判断调仓，如: python run.py signal {rec}")
+    else:
+        print("提示：run.py signal 不记录持仓止损峰值/冷却状态；实盘每日跟踪请用 signal_qmt.py")
 
 
 if __name__ == "__main__":

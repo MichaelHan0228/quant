@@ -200,52 +200,80 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
     valid = scores.index[scores.notna().sum(axis=1) >= 2]
     start_pos = max(dates.searchsorted(start), dates.searchsorted(valid[0]) + 1)
 
-    holdings: dict = {}   # code -> weight
+    holdings: dict = {}   # code -> 实际漂移权重
     nav = 1.0
     nav_idx, nav_val, cash_idx = [], [], []
     trades = []
     entry_nav = {}        # code -> 建仓时净值
     round_trips = []
     pending = None
+    pending_ex = None     # 待执行目标的总仓位档位（波动率目标量化值）
+    last_ex = None        # 上次已执行的总仓位档位
     peaks = {}            # code -> 持仓期最高收盘（移动止损用）
     entry_px = {}         # code -> 建仓开盘价（浮盈收紧止损用）
     banned = {}           # code -> 冷却截止的日期下标
 
     for i in range(start_pos, len(dates)):
         d = dates[i]
-        # ---- 昨收 → 今开（沿用旧持仓）----
+        # ---- 昨收 → 今开（沿用旧持仓，真实权重漂移）----
         if i > start_pos and holdings:
-            inv = sum(w * opens.at[d, c] / closes.at[dates[i - 1], c]
-                      for c, w in holdings.items())
-            nav *= (1 - sum(holdings.values())) + inv
-        # ---- 开盘：执行昨日信号 ----
+            cash_w = max(0.0, 1.0 - sum(holdings.values()))
+            vals = {c: w * opens.at[d, c] / closes.at[dates[i - 1], c]
+                    for c, w in holdings.items()}
+            tot = cash_w + sum(vals.values())
+            nav *= tot
+            if tot > 0:
+                holdings = {c: v / tot for c, v in vals.items()}
+        # ---- 开盘：执行昨日信号（成分不变且总仓位档位未变时，保持自然漂移不主动再平衡）----
         if pending is not None:
-            turnover = sum(abs(pending.get(c, 0) - holdings.get(c, 0))
-                           for c in set(pending) | set(holdings))
-            if turnover > 1e-9:
-                nav *= 1 - params.commission * turnover
-                for c in sorted(set(pending) | set(holdings)):
-                    old, new = holdings.get(c, 0), pending.get(c, 0)
-                    if new > old:
-                        trades.append((d, "买入", c, opens.at[d, c], new, nav))
-                        entry_nav[c] = nav
-                        peaks[c] = opens.at[d, c]
-                        entry_px[c] = opens.at[d, c]
-                    elif old > new:
-                        trades.append((d, "卖出", c, opens.at[d, c], old, nav))
-                        if new == 0:
+            same_names = set(pending) == set(holdings)
+            same_tier = (pending_ex is None or last_ex is None
+                         or abs(pending_ex - last_ex) < 1e-6)
+            do_trade = True
+            if same_names and holdings and same_tier and vols is None:
+                if params.reb_band <= 0:
+                    do_trade = False
+                else:
+                    max_dev = max(abs(pending[c] - holdings[c]) for c in pending)
+                    if max_dev <= params.reb_band:
+                        do_trade = False
+            if do_trade:
+                turnover = sum(abs(pending.get(c, 0) - holdings.get(c, 0))
+                               for c in set(pending) | set(holdings))
+                if turnover > 1e-9:
+                    nav *= 1 - params.commission * turnover
+                    for c in sorted(set(pending) | set(holdings)):
+                        old, new = holdings.get(c, 0), pending.get(c, 0)
+                        if old == 0 and new > 0:
+                            trades.append((d, "买入", c, opens.at[d, c], new, nav))
+                            entry_nav[c] = nav
+                            peaks[c] = opens.at[d, c]
+                            entry_px[c] = opens.at[d, c]
+                        elif old > 0 and new == 0:
+                            trades.append((d, "卖出", c, opens.at[d, c], old, nav))
                             peaks.pop(c, None)
                             entry_px.pop(c, None)
                             if c in entry_nav:
                                 round_trips.append(nav / entry_nav.pop(c) - 1)
-                holdings = pending
+                        elif new > old + 1e-6:
+                            trades.append((d, "加仓", c, opens.at[d, c], new, nav))
+                        elif new < old - 1e-6:
+                            trades.append((d, "减仓", c, opens.at[d, c], new, nav))
+                    holdings = pending
+                    if pending_ex is not None:
+                        last_ex = pending_ex
             pending = None
-        # ---- 今开 → 今收 ----
+            pending_ex = None
+        # ---- 今开 → 今收（真实权重漂移）----
         if holdings:
-            inv = sum(w * closes.at[d, c] / opens.at[d, c]
-                      for c, w in holdings.items())
-            nav *= (1 - sum(holdings.values())) + inv
-        cash_idx.append(1 - sum(holdings.values()))
+            cash_w = max(0.0, 1.0 - sum(holdings.values()))
+            vals = {c: w * closes.at[d, c] / opens.at[d, c]
+                    for c, w in holdings.items()}
+            tot = cash_w + sum(vals.values())
+            nav *= tot
+            if tot > 0:
+                holdings = {c: v / tot for c, v in vals.items()}
+        cash_idx.append(max(0.0, 1.0 - sum(holdings.values())))
         # ---- 收盘：移动止损检查（触发则次日开盘清仓并进入冷却）----
         stopped = set()
         if (params.stop_pct > 0 or params.atr_mult > 0
@@ -283,6 +311,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
         if stopped:
             if params.stop_sell_all:
                 pending = {}
+                pending_ex = 0.0
             else:
                 # 只卖破位标的并当日直接重算次日补位（与 signal_qmt.py 实盘一致），
                 # 破位标的已进入 banned/stopped 冷却名单，当日不会被选回
@@ -303,10 +332,10 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                               and premium[c].iat[i] > params.premium_limit}
                 pending = _target_weights(row, cur_holdings, ma_row, params,
                                           exclude, no_buy)
+                ex = 1.0
                 if params.vol_target > 0 and pending:
                     # 组合波动率目标：策略自身近 N 日日收益年化波动超目标则按比例降仓，
                     # 0.25 步进量化防每日抖动；只用到 T-1 日及之前的净值，无前视
-                    ex = 1.0
                     if len(nav_val) > params.vol_target_n:
                         r = (pd.Series(nav_val).pct_change().dropna()
                              .iloc[-params.vol_target_n:])
@@ -315,6 +344,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                             ex = min(1.0, params.vol_target / realized)
                     ex = round(ex * 4) / 4.0
                     pending = {c: w * ex for c, w in pending.items()}
+                pending_ex = ex
                 if (params.weight_mode != "equal"
                         and set(pending) == set(holdings)):
                     # 成分不变：权重随价格漂移，不做每日再平衡（防换手爆炸）
@@ -336,6 +366,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                             pending = holdings
             elif stopped:
                 pending = cur_holdings
+                pending_ex = sum(cur_holdings.values())
         nav_idx.append(d)
         nav_val.append(nav)
 
