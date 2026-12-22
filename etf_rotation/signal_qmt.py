@@ -30,11 +30,16 @@ import argparse
 import json
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
+
+from market_data import (MARKET_TZ, completed_through, market_now, qmt_dates,
+                         session_prices, signal_session_issue)
+from premium_data import MAX_AGE, QDII_CODES, premium_blocks, premium_history
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = Path(BASE) / "data"
@@ -52,7 +57,6 @@ ETF_POOL = {
     "511260": "十年国债ETF",
 }
 DEFAULT_CODES = list(ETF_POOL)
-QDII_CODES = {"513100", "513500", "513520", "513130", "513030", "513730", "513880"}
 
 
 # ---------------------------------------------------------------- 因子（纯 numpy 版，与 factors.py 等价）
@@ -225,38 +229,15 @@ def parse_holdings(spec: str, default_w: float,
 
 def load_premium_data(codes: list, dates: pd.Index,
                       manual: dict = None,
-                      data_dir: Path = DATA_DIR) -> tuple:
-    """加载 data/{code}_premium.csv，返回 (premium_df, latest_info)。
-
-    premium_df: index=dates (Timestamp), columns=codes with csv, ffill 与 backtest.py 一致
-    latest_info: {code: (date_str_or_'manual', premium_float)}
-    """
-    manual = manual or {}
-    pcols = {}
-    latest_info = {}
-    last_date = dates[-1]
-    for c in codes:
-        f = Path(data_dir) / f"{c}_premium.csv"
-        if f.exists():
-            df = pd.read_csv(f, dtype={"date": str})
-            if not df.empty and "premium" in df.columns:
-                df["date_dt"] = pd.to_datetime(df["date"])
-                df = df.dropna(subset=["premium"]).sort_values("date_dt")
-                sub = df[df["date_dt"] <= last_date]
-                if not sub.empty:
-                    latest_info[c] = (str(sub["date"].iloc[-1]),
-                                      float(sub["premium"].iloc[-1]))
-                s = df.set_index("date_dt")["premium"]
-                pcols[c] = s[~s.index.duplicated(keep="last")]
-    premium_df = pd.DataFrame(pcols).reindex(dates).ffill() if pcols else None
-    for c, val in manual.items():
+                      data_dir: Path = DATA_DIR, decision_at=None) -> tuple:
+    """Load decision-time premiums and apply today's manual quotes."""
+    premium_df, latest_info = premium_history(codes, dates, data_dir, decision_at)
+    for c, val in (manual or {}).items():
+        if not np.isfinite(val):
+            raise ValueError(f"{c} 的手动溢价率无效")
         if c in codes:
-            latest_info[c] = ("manual", float(val))
-            if premium_df is None:
-                premium_df = pd.DataFrame(index=dates, dtype=float)
-            if c not in premium_df.columns:
-                premium_df[c] = np.nan
-            premium_df.loc[last_date, c] = float(val)
+            latest_info[c] = ("manual", float(val), 0)
+            premium_df.loc[dates[-1], c] = float(val)
     return premium_df, latest_info
 
 
@@ -264,8 +245,9 @@ def active_cooldowns(banned: dict, dates: pd.Index,
                      last_date: pd.Timestamp) -> dict:
     """按交易日历计算仍在冷却期的标的，返回 {code: remaining_trading_days}。
 
-    与 backtest.py 完全等价：第 i 日止损，banned[c] = i + cd，
+    正常次日开盘成交时，第 i 日止损，banned[c] = i + cd，
     当日(elapsed=0)及之后 cd-1 个交易日均排除，第 cd 个交易日(elapsed==cd)解禁。
+    延迟成交时以实际退出前一交易日为起算日。
     同时兼容旧版 state_qmt.json 的自然日字符串格式 'YYYY-MM-DD'。
     """
     cal = dates[dates <= last_date]
@@ -306,9 +288,8 @@ def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
     if len(valid) <= vol_target_n + 1:
         return 1.0, None
 
-    opens = pd.DataFrame({c: df["open"] for c, df in panel.items()}).reindex(dates).ffill()
-    closes = pd.DataFrame({c: df["close"] for c, df in panel.items()}).reindex(dates).ffill()
-    start_pos = dates.searchsorted(valid[0]) + 1
+    executable, opens, closes = session_prices(panel, dates)
+    start_pos = dates.searchsorted(valid[0])
 
     holdings = {}
     nav = 1.0
@@ -319,6 +300,7 @@ def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
     peaks = {}
     entry_px = {}
     banned = {}
+    stop_pending = set()
     last_ex_out, last_realized = 1.0, None
 
     for i in range(start_pos, len(dates)):
@@ -336,9 +318,14 @@ def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
             same_tier = (pending_ex is None or last_ex is None
                          or abs(pending_ex - last_ex) < 1e-6)
             if not (same_names and holdings and same_tier):
-                turnover = sum(abs(pending.get(c, 0) - holdings.get(c, 0))
-                               for c in set(pending) | set(holdings))
-                if turnover > 1e-9:
+                changes = {c: abs(pending.get(c, 0) - holdings.get(c, 0))
+                           for c in set(pending) | set(holdings)}
+                turnover = sum(changes.values())
+                if turnover <= 1e-9:
+                    if pending_ex is not None:
+                        last_ex = pending_ex
+                elif all(change <= 1e-9 or pd.notna(executable.at[d, c])
+                         for c, change in changes.items()):
                     nav *= 1 - 0.0001 * turnover
                     for c in sorted(set(pending) | set(holdings)):
                         old, new = holdings.get(c, 0), pending.get(c, 0)
@@ -348,6 +335,9 @@ def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
                         elif old > 0 and new == 0:
                             peaks.pop(c, None)
                             entry_px.pop(c, None)
+                            if c in stop_pending:
+                                stop_pending.remove(c)
+                                banned[c] = i + stop_cd - 1
                     holdings = pending
                     if pending_ex is not None:
                         last_ex = pending_ex
@@ -362,7 +352,7 @@ def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
             if tot > 0:
                 holdings = {c: v / tot for c, v in vals.items()}
 
-        stopped = set()
+        stopped = stop_pending.copy()
         if stop_pct > 0:
             for c in holdings:
                 peaks[c] = max(peaks.get(c, closes.at[d, c]), closes.at[d, c])
@@ -371,7 +361,7 @@ def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
                 stop_c = profit_stop if in_profit else stop_pct
                 if stop_c > 0 and closes.at[d, c] < peaks[c] * (1 - stop_c):
                     stopped.add(c)
-                    banned[c] = i + stop_cd
+                    stop_pending.add(c)
 
         cur_holdings = ({c: w for c, w in holdings.items() if c not in stopped}
                         if stopped else holdings)
@@ -381,10 +371,7 @@ def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
             exclude = {c for c, until in banned.items() if i < until} | stopped
             no_buy = set()
             if premium_df is not None and premium_limit > 0:
-                no_buy = {c for c in row.index
-                          if c in premium_df.columns
-                          and not pd.isna(premium_df[c].iat[i])
-                          and premium_df[c].iat[i] > premium_limit}
+                no_buy = premium_blocks(premium_df.iloc[i].reindex(row.index), premium_limit)
             pending = target_weights(row, cur_holdings, top_k, threshold,
                                      exclude, no_buy)
             ex = 1.0
@@ -397,7 +384,7 @@ def simulate_vol_exposure(scores_df: pd.DataFrame, panel: dict,
                     ex = min(1.0, vol_target / realized)
             ex = round(ex * 4) / 4.0
             if pending:
-                pending = {c: w * ex for c, w in pending.items()}
+                pending = {c: w * ex for c, w in pending.items() if w * ex > 0}
             pending_ex = ex
             last_ex_out, last_realized = ex, realized
         elif stopped:
@@ -427,31 +414,34 @@ def fetch_panel(codes: list, days: int = 260) -> dict:
         xtdata.enable_hello = False
     except Exception:
         pass
-    start = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
-    end = datetime.now().strftime("%Y%m%d")
+    now = market_now()
+    start = (now - timedelta(days=days)).strftime("%Y%m%d")
+    cutoff = completed_through(now)
+    end = cutoff.replace("-", "")
     panel = {}
     for code in codes:
         qc = _qmt_code(code)
         xtdata.download_history_data(qc, period="1d", start_time=start, end_time=end)
         d = xtdata.get_market_data_ex(
             [], [qc], period="1d", start_time=start, end_time=end,
-            dividend_type="front")
+            dividend_type="front", fill_data=False)
         df = d[qc]
         if df.empty:
             raise RuntimeError(f"{qc} 无数据，MiniQMT 是否已登录？")
-        idx = df.index.astype(str)
-        try:
-            dates = pd.to_datetime(idx, format="%Y%m%d")
-        except ValueError:  # 部分版本返回毫秒时间戳
-            dates = pd.to_datetime(idx.astype(np.int64), unit="ms")
+        dates = qmt_dates(df.index)
         out = pd.DataFrame({
             "date": dates,
             "open": df["open"].astype(float).values,
             "close": df["close"].astype(float).values,
             "high": df["high"].astype(float).values,
             "low": df["low"].astype(float).values,
+            "volume": df["volume"].astype(float).values,
         })
+        out = out[(out["date"] <= pd.Timestamp(cutoff)) &
+                  out[["open", "close", "high", "low", "volume"]].gt(0).all(axis=1)]
         out = out.drop_duplicates("date").sort_values("date").set_index("date")
+        if out.empty:
+            raise RuntimeError(f"{qc} 没有已收盘且有成交的日线")
         panel[code] = out
         print(f"  {ETF_POOL.get(code, code)}({qc}): "
               f"{out.index[0].date()} ~ {out.index[-1].date()}, {len(out)} 根")
@@ -473,8 +463,14 @@ def load_state(path: str = STATE_FILE) -> dict:
 
 
 def save_state(state: dict, path: str = STATE_FILE):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
+    path = Path(path)
+    with NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp") as tmp:
+        temp_path = Path(tmp.name)
+    try:
+        temp_path.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- 核心信号计算（可独立单测）
@@ -494,16 +490,27 @@ def evaluate_signal(panel: dict, codes: list, state: dict,
                     premium_manual: dict = None,
                     weights: tuple = (0.3, 0.3, 0.4),
                     window: int = 25,
-                    data_dir: Path = DATA_DIR) -> dict:
+                    data_dir: Path = DATA_DIR, decision_at=None,
+                    confirm_fill: bool = False, peak_px_override: dict = None) -> dict:
     """执行完整的实盘信号评估，返回结构化结果字典与更新后的 state。"""
+    if decision_at is not None:
+        cutoff = pd.Timestamp(completed_through(pd.Timestamp(decision_at).tz_convert(MARKET_TZ)))
+        panel = {c: panel[c].loc[:cutoff] for c in codes}
+    if any(panel[c].empty for c in codes):
+        raise RuntimeError("标的缺少已完成的交易日")
     last_dates = {c: panel[c].index[-1] for c in codes}
-    common_last, max_last = min(last_dates.values()), max(last_dates.values())
+    common = panel[codes[0]].index
+    for c in codes[1:]:
+        common = common.intersection(panel[c].index)
+    if common.empty:
+        raise RuntimeError("标的没有共同完成的交易日")
+    common_last, max_last = common.max(), max(last_dates.values())
     date_warning = None
     if max_last > common_last:
         behind = [c for c, dt in last_dates.items() if dt < max_last]
         date_warning = (
-            f"数据日期未对齐（{','.join(behind)} 截至 {common_last.date()}，"
-            f"其余已至 {max_last.date()}），已对齐至共同最新交易日 {common_last.date()}"
+            f"行情日期未对齐（{','.join(behind)} 未更新至 {max_last.date()}），"
+            f"仅预览共同交易日 {common_last.date()}"
         )
         panel = {c: panel[c].loc[:common_last] for c in codes}
 
@@ -516,45 +523,82 @@ def evaluate_signal(panel: dict, codes: list, state: dict,
     last_date_str = last_date.strftime("%Y-%m-%d")
     closes = {c: float(panel[c]["close"].loc[:last_date].iloc[-1]) for c in codes}
 
-    saved_weights = state.get("weights", {})
-    holding_codes, hold_weights = parse_holdings(
-        holdings_spec or "", 1.0 / top_k, saved_weights)
+    previous = state if state.get("version") == 2 else {}
+    saved_weights = previous.get("weights", {})
+    pending_order = previous.get("pending")
+    if holdings_spec is None:
+        holding_codes, hold_weights = list(saved_weights), dict(saved_weights)
+    else:
+        fallback = pending_order["target"] if confirm_fill and pending_order else saved_weights
+        holding_codes, hold_weights = parse_holdings(holdings_spec, 1.0 / top_k, fallback)
+    if (len(hold_weights) > top_k or set(hold_weights) - set(codes)
+            or any(not np.isfinite(w) or w <= 0 for w in hold_weights.values())
+            or sum(hold_weights.values()) > 1 + 1e-6):
+        raise ValueError("当前持仓需在标的池内，持仓数、权重须符合组合约束")
+    if previous.get("last_date", "") > last_date_str:
+        raise ValueError("行情日期早于已保存的实盘状态")
+    applied_exposure = previous.get("applied_exposure")
+    if confirm_fill:
+        if (holdings_spec is None or not pending_order
+                or pending_order["date"] >= last_date_str
+                or set(pending_order["target"]) != set(hold_weights)):
+            raise ValueError("确认成交时需提供实际持仓，且应与上一交易日已保存的目标成分一致")
+        applied_exposure = pending_order["exposure"]
+        pending_order = None
+    if applied_exposure is None and hold_weights:
+        # First observation: estimate the prior tier once from supplied weights.
+        initial_exposure = sum(hold_weights.values()) * top_k / len(hold_weights)
+        applied_exposure = min(1.0, round(initial_exposure * 4) / 4)
 
-    peaks = dict(state.get("peaks", {}))
-    entry_px = dict(state.get("entry_px", {}))
-    for c, px in (entry_px_override or {}).items():
-        entry_px[c] = float(px)
+    peaks = {c: px for c, px in previous.get("peaks", {}).items() if c in hold_weights}
+    entry_px = {c: px for c, px in previous.get("entry_px", {}).items() if c in hold_weights}
+    for overrides, values in ((entry_px_override, entry_px), (peak_px_override, peaks)):
+        for c, px in (overrides or {}).items():
+            if c not in hold_weights or not np.isfinite(px) or px <= 0:
+                raise ValueError(f"{c} 的持仓价格覆盖值无效")
+            values[c] = float(px)
 
-    banned = dict(state.get("banned", {}))
+    banned = dict(previous.get("banned", {}))
+    stop_orders = dict(previous.get("stop_orders", {}))
+    for c in list(stop_orders):
+        if c not in hold_weights:
+            # A confirmed exit on this session retains the original 5-session convention.
+            banned[c] = {"stop_date": dates[-2].strftime("%Y-%m-%d"), "cd": stop_orders.pop(c)["cd"]}
 
     # ---- 1. 移动止损 + 浮盈收紧检查 ----
     holding_status = []
-    stopped = []
+    stopped = list(stop_orders)
     missing_entry_px = []
     if stop_pct > 0 or profit_trigger > 0:
         for c in holding_codes:
             if c not in closes:
                 continue
             cur = closes[c]
-            peak = max(float(peaks.get(c, 0) or 0), cur)
+            observed_closes = panel[c]["close"]
+            if c in saved_weights:
+                observed_closes = observed_closes.loc[previous["last_date"]:]
+            else:
+                observed_closes = observed_closes.iloc[-1:]
+            peak = max(float(peaks.get(c, 0) or 0), float(entry_px.get(c, 0)),
+                       float(observed_closes.max()), cur)
             peaks[c] = peak
             ep = float(entry_px.get(c, 0) or 0)
             if ep <= 0:
-                ep = cur
                 missing_entry_px.append(c)
             peak_gain = peak / ep - 1 if ep > 0 else 0.0
             in_profit = profit_trigger > 0 and peak_gain >= profit_trigger
             stop_c = profit_stop if in_profit else stop_pct
             dd = cur / peak - 1 if peak > 0 else 0.0
-            hit = stop_c > 0 and cur < peak * (1 - stop_c)
+            hit = c in stop_orders or (stop_c > 0 and cur < peak * (1 - stop_c))
             holding_status.append({
                 "code": c, "close": cur, "entry_px": ep, "peak": peak,
                 "peak_gain": peak_gain, "dd": dd, "in_profit": in_profit,
                 "stop_line": stop_c, "hit": hit,
             })
             if hit:
-                stopped.append(c)
-                banned[c] = {"stop_date": last_date_str, "cd": stop_cd}
+                if c not in stop_orders:
+                    stopped.append(c)
+                    stop_orders[c] = {"date": last_date_str, "cd": stop_cd}
 
     active_holdings = [c for c in holding_codes if c not in stopped]
 
@@ -564,26 +608,20 @@ def evaluate_signal(panel: dict, codes: list, state: dict,
 
     # ---- 3. QDII 溢价率检查 ----
     premium_df, prem_info = load_premium_data(
-        codes, dates, manual=premium_manual, data_dir=data_dir)
+        codes, dates, manual=premium_manual, data_dir=data_dir, decision_at=decision_at)
     no_buy = set()
     prem_warnings = []
     if premium_limit > 0:
+        no_buy = premium_blocks(premium_df.iloc[-1], premium_limit)
         for c in codes:
             if c in prem_info:
-                p_date, p_val = prem_info[c]
-                if p_val > premium_limit:
-                    no_buy.add(c)
-                if p_date != "manual":
-                    lag = int((dates[dates <= last_date] > pd.Timestamp(p_date)).sum())
-                    if lag > 3:
-                        prem_warnings.append(
-                            f"{c}({ETF_POOL.get(c, c)}) 溢价数据滞后 {lag} 个交易日"
-                            f"（截至 {p_date}，最近溢价 {p_val:.2%}），"
-                            f"建议运行 python fetch_premium.py {c} 或传 --premium {c}:数值")
+                p_date, p_val, lag = prem_info[c]
+                if lag > MAX_AGE:
+                    prem_warnings.append(
+                        f"{c} 溢价数据滞后 {lag} 个交易日（{p_date}，{p_val:.2%}），新开仓待确认")
             elif c in QDII_CODES:
                 prem_warnings.append(
-                    f"{c}({ETF_POOL.get(c, c)}) 无溢价数据文件，本次未对其做溢价过滤；"
-                    f"建议运行 python fetch_premium.py {c} 或传 --premium {c}:数值")
+                    f"{c} 缺少已验证可用的溢价数据，新开仓待确认")
 
     # ---- 4. 因子评分 + 组合波动率目标 ----
     scores_df = score_matrix(panel, dates, window, weights)
@@ -591,45 +629,44 @@ def evaluate_signal(panel: dict, codes: list, state: dict,
     if len(scores) < 2:
         raise RuntimeError(f"有效标的不足 2 只（{list(scores.index)}），无法横截面标准化")
 
+    replay_premium = None
+    if vol_target > 0 and premium_limit > 0:
+        replay_premium, _ = premium_history(codes, dates, data_dir, estimate_history=True)
     exposure, realized_vol = simulate_vol_exposure(
         scores_df, panel, top_k=top_k, threshold=threshold,
         stop_pct=stop_pct, stop_cd=stop_cd,
         profit_trigger=profit_trigger, profit_stop=profit_stop,
         vol_target=vol_target, vol_target_n=vol_target_n,
-        premium_df=premium_df, premium_limit=premium_limit,
+        premium_df=replay_premium, premium_limit=premium_limit,
     )
 
     # ---- 5. 目标持仓与权重 ----
     hold_dict = {c: hold_weights[c] for c in active_holdings if c in scores.index}
     base_target = target_weights(scores, hold_dict, top_k, threshold,
                                  exclude=exclude, no_buy=no_buy)
-    target = {c: w * exposure for c, w in base_target.items()}
+    target = {c: w * exposure for c, w in base_target.items() if w * exposure > 0}
 
     # 原始持仓字典（含今日触发止损待卖出的标的，用于展示清晰调仓指令）
-    orig_hold_dict = {c: hold_weights[c] for c in holding_codes if c in scores.index}
+    orig_hold_dict = hold_weights
 
-    # ---- 6. 构造新状态 ----
-    new_peaks = {}
-    new_entry_px = {}
-    for c in target:
-        if c in hold_dict:
-            new_peaks[c] = float(peaks.get(c, closes[c]) or closes[c])
-            new_entry_px[c] = float(entry_px.get(c, closes[c]) or closes[c])
-        else:
-            new_peaks[c] = closes[c]
-            new_entry_px[c] = closes[c]
-        if new_peaks[c] <= 0:
-            new_peaks[c] = closes[c]
-        if new_entry_px[c] <= 0:
-            new_entry_px[c] = closes[c]
-
+    # State describes the broker holdings observed today, plus a separate order.
+    rebalance = (set(target) != set(hold_weights)
+                 or (bool(target) and exposure != applied_exposure))
+    if rebalance:
+        pending_order = {"date": last_date_str, "target": target, "exposure": exposure}
+    else:
+        pending_order = None
     kept_banned = {c: banned[c] for c in banned if c in cooldowns}
     new_state = {
+        "version": 2,
         "last_date": last_date_str,
-        "peaks": new_peaks,
-        "entry_px": new_entry_px,
-        "weights": {c: round(w, 6) for c, w in target.items()},
+        "peaks": peaks,
+        "entry_px": entry_px,
+        "weights": hold_weights,
+        "applied_exposure": applied_exposure,
         "banned": kept_banned,
+        "stop_orders": stop_orders,
+        "pending": pending_order,
     }
 
     return {
@@ -650,6 +687,7 @@ def evaluate_signal(panel: dict, codes: list, state: dict,
         "orig_hold_dict": orig_hold_dict,
         "hold_dict": hold_dict,
         "target": target,
+        "rebalance": rebalance,
         "new_state": new_state,
     }
 
@@ -662,6 +700,9 @@ def main():
                     help="当前持仓，如 512890,511260 或 512890:0.375,511260:0.375（空仓传 \"\"）")
     ap.add_argument("--entry-px", default="",
                     help="持仓建仓成本价（浮盈收紧止损用），如 512890:1.05,511260:115.2")
+    ap.add_argument("--peak-px", default="", help="初始化持仓时补录已核实的最高收盘价")
+    ap.add_argument("--confirm-fill", action="store_true",
+                    help="确认此前保存的目标已成交，配合 --holdings 传入实际持仓")
     ap.add_argument("--top-k", type=int, default=2)
     ap.add_argument("--threshold", type=float, default=1.5)
     ap.add_argument("--stop", type=float, default=0.13, help="基础移动止损比例，0=关闭")
@@ -691,6 +732,7 @@ def main():
     profit_trigger, profit_stop = (float(x) for x in args.profit_lock.split(","))
     codes = [c.strip() for c in args.codes.split(",") if c.strip()]
     entry_px_override = parse_kv_floats(args.entry_px)
+    peak_px_override = parse_kv_floats(args.peak_px)
     premium_manual = parse_kv_floats(args.premium)
 
     if args.refresh_premium and args.premium_limit > 0:
@@ -703,6 +745,13 @@ def main():
     print("加载 QMT 日线数据（前复权）...")
     panel = fetch_panel(codes, days=args.days)
     state = load_state()
+    now = market_now()
+    session_issue = signal_session_issue(
+        (panel[c].index[-1] for c in codes), now, state_date=state.get("last_date"))
+    if args.confirm_fill and session_issue:
+        ap.error(f"无法确认成交：{session_issue}")
+    if state.get("version") != 2 and state.get("last_date"):
+        print("旧版状态将按实际持仓重新建档，请用 --entry-px / --peak-px 补录已核实的价格。")
 
     res = evaluate_signal(
         panel=panel, codes=codes, state=state,
@@ -713,7 +762,8 @@ def main():
         profit_trigger=profit_trigger, profit_stop=profit_stop,
         vol_target=args.vol_target, vol_target_n=args.vol_target_n,
         premium_limit=args.premium_limit, premium_manual=premium_manual,
-        weights=weights, window=args.window,
+        weights=weights, window=args.window, decision_at=now,
+        confirm_fill=args.confirm_fill, peak_px_override=peak_px_override,
     )
 
     last_date = res["last_date"]
@@ -739,13 +789,13 @@ def main():
             tag = (f"浮盈收紧 {st['stop_line']:.0%}" if st["in_profit"]
                    else f"基础止损 {st['stop_line']:.0%}")
             flag = "  ⚠️ 触发止损→清仓" if st["hit"] else ""
-            print(f"  {c}({ETF_POOL.get(c, c)}): 成本 {st['entry_px']:.3f} | "
+            cost = f"{st['entry_px']:.3f}" if st["entry_px"] > 0 else "待录入"
+            print(f"  {c}({ETF_POOL.get(c, c)}): 成本 {cost} | "
                   f"峰值 {st['peak']:.3f}({st['peak_gain']:+.1%}) | "
                   f"收盘 {st['close']:.3f}(回撤 {st['dd']:+.2%}) | {tag}{flag}")
         if res["missing_entry_px"] and profit_trigger > 0:
             miss = ",".join(res["missing_entry_px"])
-            print(f"  提示: {miss} 尚无历史成本价记录，暂以今日收盘估算；"
-                  f"如已有较高浮盈请用 --entry-px 传入真实成本价")
+            print(f"  提示: {miss} 尚无历史成本价。用 --entry-px 补录以启用浮盈收紧。")
 
     # ---- 输出溢价提醒 ----
     for msg in res["prem_warnings"]:
@@ -804,28 +854,29 @@ def main():
         return f"{body}（现金 {_fmt_pct(cash)}）" if cash > 1e-4 else body
 
     print(f"\n信号：当前持仓 [{_fmt(orig_hold)}] → 目标持仓 [{_fmt(target)}]")
-    same_names = bool(orig_hold) and set(target) == set(orig_hold)
-    same_tier = abs(sum(target.values()) - sum(orig_hold.values())) < 0.05
-    if same_names and same_tier:
+    if session_issue:
+        print(f"      {session_issue}，本次仅预览。")
+    elif args.holdings is None:
+        print("      传入 --holdings 后可生成基于实际持仓的调仓指令。")
+    elif not res["rebalance"]:
         print("      无需调仓（成分与总仓位档位未变，允许持仓权重自然漂移）")
     else:
         diff = [c for c in sorted(set(target) | set(orig_hold))
                 if abs(target.get(c, 0) - orig_hold.get(c, 0)) > 1e-4]
         if not diff:
-            print("      无需调仓")
+            print("      当前权重已达到新档位，可在下一次记录时确认档位。")
         else:
             for c in diff:
                 old, new = orig_hold.get(c, 0.0), target.get(c, 0.0)
                 action = "买入/加仓" if new > old else ("卖出/清仓" if new == 0 else "减仓")
-                print(f"      次日开盘{action} {c}({ETF_POOL.get(c, c)}) "
+                print(f"      下个交易日开盘{action} {c}({ETF_POOL.get(c, c)}) "
                       f"仓位 {_fmt_pct(old)}→{_fmt_pct(new)}")
 
     # ---- 状态落盘（避免未传 --holdings 仅查看评分时误覆盖已有实盘状态）----
     if args.no_save:
         print("\n（--no-save 模式，未写入状态文件）")
-    elif args.holdings is None and (state.get("peaks") or state.get("banned")):
-        print(f"\n（未传 --holdings，保留已有 {STATE_FILE} 未覆盖；"
-              f"请传入当前持仓以更新止损峰值与冷却状态）")
+    elif args.holdings is None or session_issue:
+        print("\n（本次为预览，实盘状态保持原记录）")
     else:
         save_state(res["new_state"])
         print(f"\n状态已保存: {STATE_FILE}")

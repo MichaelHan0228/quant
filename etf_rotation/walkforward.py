@@ -1,157 +1,126 @@
-# -*- coding: utf-8 -*-
-"""Walk-forward 样本外验证（QMT 数据，2014 起）。
-
-每年底用截至当年的全部历史做参数网格选优（样本内卡玛最高），冻结参数跑
-下一自然年（样本外），逐年滚动；最后把所有样本外年份的日收益拼接成一条
-"如果当年真的每年调一次参实盘运行"的净值曲线，并与当前默认参数（窗口25/
-权重0.3,0.3,0.4/止损10%）同期表现对比。
-
-网格：窗口 {20,25,30} x 权重 {(0.3,.3,.4),(1/3,1/3,1/3),(0.4,.3,.3)} x 止损 {8%,10%,12%}
-固定：阈值 1.5、Top2 等权、只卖破位(stop_sell_all=False)、国债替补池。
-因子矩阵因果无未来函数，每个窗口全历史只算一次，各轮复用。
-
-用法: python walkforward.py
-"""
-import os
-import time
+"""用截至上一年底的数据选参，在连续账户里执行逐年样本外策略。"""
+import argparse
+from itertools import product
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from backtest import run_backtest
-from factors import Params, composite_scores, factor_matrices
+from factors import composite_scores, factor_matrices
+from market_data import read_daily_csv
+from run import _params_from, _parse_args
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE, "data_qmt")
 
-POOL = ["512890", "159949", "513100", "518880", "159985", "511260"]
-CORE5 = ["512890", "159949", "513100", "518880", "159985"]
-BOND = "511010"
+BASE = Path(__file__).parent
 TRAIN_START = "2014-01-01"
-OOS_YEARS = list(range(2019, 2027))   # 2026 为部分年（数据至 2026-08-12）
-
-WINDOWS = [20, 25, 30]
-WEIGHTS = [(0.3, 0.3, 0.4), (1 / 3, 1 / 3, 1 / 3), (0.4, 0.3, 0.3)]
-STOPS = [0.10, 0.12, 0.14]   # 12~15% 为参数平台（2014 起回测验证），8% 已确认过紧
-THRESHOLD = 1.5
-TOP_K = 2
-
-DEFAULT = (25, (0.3, 0.3, 0.4), 0.13)  # 当前默认配置，作对比基准
+OOS_START = 2019
+WINDOWS = (20, 25, 30)
+WEIGHTS = ((0.3, 0.3, 0.4), (1 / 3, 1 / 3, 1 / 3), (0.4, 0.3, 0.3))
+STOPS = (0.10, 0.12, 0.14)
+DEFAULT_ARGS = _parse_args(["backtest"])
+DEFAULT = (DEFAULT_ARGS.window, tuple(map(float, DEFAULT_ARGS.weights.split(","))), DEFAULT_ARGS.stop)
 
 
-def load_panel(codes) -> dict:
-    panel = {}
-    for code in codes:
-        df = pd.read_csv(os.path.join(DATA_DIR, f"{code}.csv"), dtype={"date": str})
-        panel[code] = df.set_index("date")
-    return panel
+def make_params(window, weights, stop):
+    return _params_from(_parse_args([
+        "backtest", "--window", str(window), "--weights", ",".join(map(str, weights)),
+        "--stop", str(stop),
+    ]))
 
 
-def perf(nav: pd.Series):
-    n = len(nav)
-    ann = (nav.iloc[-1] / nav.iloc[0]) ** (252 / n) - 1 if n > 1 else 0.0
-    dd = (nav / nav.cummax() - 1).min()
-    ret = nav.pct_change().dropna()
-    sharpe = ret.mean() / ret.std() * np.sqrt(252) if ret.std() > 0 else 0.0
-    return ann, dd, sharpe
+def choose_parameters(score_sets, panel, years):
+    """Rank each candidate using only the NAV prefix ending before that fold."""
+    best = {}
+    last_train_date = f"{max(years) - 1}-12-31"
+    for (window, weights), scores in score_sets.items():
+        training_scores = scores.loc[:last_train_date]
+        for stop in STOPS:
+            config = (window, weights, stop)
+            nav = run_backtest(training_scores, panel, make_params(*config),
+                               start=TRAIN_START)["nav"]
+            for year in years:
+                prefix = nav.loc[:f"{year - 1}-12-31"]
+                if len(prefix) < 2:
+                    continue
+                ann = (prefix.iloc[-1] / prefix.iloc[0]) ** (252 / len(prefix)) - 1
+                drawdown = (prefix / prefix.cummax() - 1).min()
+                calmar = ann / -drawdown if drawdown < 0 else (np.inf if ann > 0 else 0.0)
+                rank = (calmar, ann)
+                if year not in best or rank > best[year][0]:
+                    best[year] = (rank, config)
+    if set(best) != set(years):
+        missing = sorted(set(years) - set(best))
+        raise ValueError(f"样本外年份缺少样本内数据：{missing}")
+    return best
+
+
+def run_oos(score_sets, panel, choices):
+    """Switch only the close's signal and stop rule, keeping the account continuous.
+
+    The first fold starts from cash. The first open of every later fold still
+    executes the preceding session's signal. Its first close uses the new rule.
+    """
+    frames = []
+    stop_dates = []
+    for year, (_, (window, weights, stop)) in sorted(choices.items()):
+        frame = score_sets[window, weights].loc[f"{year}-01-01":f"{year}-12-31"]
+        frames.append(frame)
+        stop_dates.append(pd.Series(stop, index=frame.index))
+    scores = pd.concat(frames)
+    return run_backtest(scores, panel, make_params(*DEFAULT),
+                        start=f"{min(choices)}-01-01", stop_by_date=pd.concat(stop_dates))
 
 
 def main():
-    t_start = time.time()
-    print("加载 QMT 数据...", flush=True)
-    panel = load_panel(POOL + [BOND])
-    union = None
-    for df in panel.values():
-        union = df.index if union is None else union.union(df.index)
-    dates = union.sort_values()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=BASE / "data_qmt",
+                        help="六只默认 ETF 的日线 CSV 目录")
+    args = parser.parse_args()
+    codes = DEFAULT_ARGS.codes.split(",")
+    panel = {code: read_daily_csv(args.data_dir / f"{code}.csv").set_index("date")
+             for code in codes}
+    dates = pd.Index(sorted({date for frame in panel.values() for date in frame.index}))
+    years = sorted({int(date[:4]) for date in dates if int(date[:4]) >= OOS_START})
+    if not years:
+        raise ValueError("没有样本外交易日")
+    score_sets = {}
+    for window in sorted(set(WINDOWS) | {DEFAULT[0]}):
+        factors = factor_matrices(panel, dates, make_params(window, DEFAULT[1], DEFAULT[2]))
+        weights_for_window = WEIGHTS if window in WINDOWS else ()
+        for weights in dict.fromkeys((*weights_for_window, DEFAULT[1])):
+            score_sets[window, weights] = composite_scores(factors, weights)
+        print(f"窗口 {window} 因子矩阵完成", flush=True)
 
-    # 因子矩阵按窗口缓存（因果：t 日因子只依赖 t 日及之前数据，无未来函数）
-    fm_cache = {}
-    for w in WINDOWS:
-        t0 = time.time()
-        fm_cache[w] = factor_matrices(panel, dates, Params.with_window(w))
-        print(f"窗口 {w} 因子矩阵完成 ({time.time() - t0:.0f}s)", flush=True)
-
-    def masked_scores(window, weights):
-        fm = fm_cache[window].copy()
-        full = fm["bias"][CORE5].notna().all(axis=1)
-        for fac in ("bias", "slope", "eff"):
-            fm.loc[full, (fac, BOND)] = np.nan
-        return composite_scores(fm, weights)
-
-    def make_params(w, wt, sp):
-        return Params.with_window(w, weights=wt, threshold=THRESHOLD,
-                                  top_k=TOP_K, stop_pct=sp, stop_sell_all=False)
-
-    results = []
-    oos_rets = []
-    for Y in OOS_YEARS:
-        train_end = f"{Y - 1}-12-31"
-        # ---- 样本内选参（卡玛最高，年化收益做平手裁决）----
-        best = None
-        for w in WINDOWS:
-            for wt in WEIGHTS:
-                s_tr = masked_scores(w, wt).loc[:train_end]
-                for sp in STOPS:
-                    res = run_backtest(s_tr, panel, make_params(w, wt, sp),
-                                       start=TRAIN_START)
-                    ann, dd, _ = perf(res["nav"])
-                    calmar = ann / abs(dd) if dd < 0 else np.inf
-                    if best is None or (calmar, ann) > best[0]:
-                        best = ((calmar, ann), (w, wt, sp))
-        w, wt, sp = best[1]
-        # ---- 冻结参数，跑样本外年份 ----
-        res = run_backtest(masked_scores(w, wt), panel, make_params(w, wt, sp),
-                           start=TRAIN_START)
-        nav = res["nav"]
-        rets = nav.pct_change().loc[f"{Y}-01-01":f"{Y}-12-31"].dropna()
-        oos_rets.append(rets)
-        oos_ret = (1 + rets).prod() - 1
-        results.append({"year": Y, "window": w, "weights": wt, "stop": sp,
-                        "is_calmar": best[0][0], "oos_ret": oos_ret})
-        print(f"OOS {Y}: 最优 窗口{w} 权重{tuple(round(x,3) for x in wt)} 止损{sp:.0%} "
-              f"(样本内卡玛 {best[0][0]:.2f}) → 样本外收益 {oos_ret:.2%}", flush=True)
-
-    # ---- 拼接样本外净值 ----
-    all_rets = pd.concat(oos_rets)
-    stitched = (1 + all_rets).cumprod()
-    ann, dd, sharpe = perf(stitched)
-
-    # ---- 对比基准：默认参数同期表现 ----
-    res_def = run_backtest(masked_scores(*DEFAULT[:2], ), panel,
-                           make_params(*DEFAULT), start=TRAIN_START)
-    nav_def = res_def["nav"]
-    rets_def = nav_def.pct_change().loc["2019-01-01":].dropna()
-    base = (1 + rets_def).cumprod()
-    ann_b, dd_b, sharpe_b = perf(base)
-
-    print("\n========== Walk-forward 结果汇总 ==========")
-    df = pd.DataFrame(results)
-    df["weights"] = df["weights"].apply(lambda x: "/".join(f"{v:.2f}" for v in x))
-    print(df.to_string(index=False))
-    print(f"\n样本外拼接 (2019~2026-08):")
-    print(f"  年化 {ann:.2%} | 最大回撤 {dd:.2%} | 夏普 {sharpe:.2f} | 卡玛 {ann/abs(dd) if dd<0 else float('inf'):.2f}")
-    print(f"默认参数同期 (2019~2026-08):")
-    print(f"  年化 {ann_b:.2%} | 最大回撤 {dd_b:.2%} | 夏普 {sharpe_b:.2f} | 卡玛 {ann_b/abs(dd_b) if dd_b<0 else float('inf'):.2f}")
-    print(f"样本外/样本内(默认参数全样本年化见此前回测 20.42%) 衰减: "
-          f"{ann / 0.2042:.0%}" if ann > 0 else "")
+    training_scores = {key: score_sets[key] for key in product(WINDOWS, WEIGHTS)}
+    choices = choose_parameters(training_scores, panel, years)
+    rolling = run_oos(score_sets, panel, choices)
+    default = run_oos(score_sets, panel, {year: ((0, 0), DEFAULT) for year in years})
+    daily_returns = rolling["nav"].pct_change()
+    for year, ((calmar, _), (window, weights, stop)) in sorted(choices.items()):
+        realized = (1 + daily_returns.loc[str(year)].dropna()).prod() - 1
+        print(f"{year} 窗口 {window} 权重 {weights} 止损 {stop:.0%} "
+              f"样本内卡玛 {calmar:.2f} 样本外收益 {realized:.2%}")
+    for label, result in (("逐年选参", rolling), ("固定默认参数", default)):
+        metrics = result["metrics"]
+        print(f"{label} {metrics['区间']} 年化 {metrics['年化收益']} "
+              f"最大回撤 {metrics['最大回撤']} 夏普 {metrics['夏普']}")
 
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei"]
-    plt.rcParams["axes.unicode_minus"] = False
+
     fig, ax = plt.subplots(figsize=(12, 6))
-    stitched.plot(ax=ax, label="walk-forward OOS (yearly re-optimized)")
-    base.plot(ax=ax, label="default params (in-sample chosen)")
-    ax.set_title("Walk-forward out-of-sample vs default params (2019~2026-08)")
+    rolling["nav"].plot(ax=ax, label="Walk-forward")
+    default["nav"].plot(ax=ax, label="Default parameters")
+    ax.set_title(f"Walk-forward vs default ({years[0]}–{years[-1]})")
     ax.legend()
     ax.grid(alpha=0.3)
-    out = os.path.join(BASE, "output", "walkforward_oos.png")
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    fig.savefig(out, dpi=120, bbox_inches="tight")
-    print(f"\n净值对比图: {out}")
-    print(f"总耗时 {time.time() - t_start:.0f}s")
+    output = BASE / "output" / "walkforward_oos.png"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output, dpi=120, bbox_inches="tight")
+    plt.close(fig)
+    print(f"净值对比图 {output}")
 
 
 if __name__ == "__main__":

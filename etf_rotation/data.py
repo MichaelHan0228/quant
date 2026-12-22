@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from market_data import MARKET_TZ, completed_through, market_now
+
 DATA_DIR = Path(__file__).parent / "data"
 
 # 标的池：代码 -> (腾讯带前缀代码, 名称)。512890/513100/518880 沪市，159949 深市。
@@ -81,14 +83,13 @@ def _fetch_chunk(tencent_code: str, start: str, end: str, count: int = 640) -> l
     raise last_err
 
 
-def _fetch_remote(code: str, start: str) -> pd.DataFrame:
+def _fetch_remote(code: str, start: str, end: str) -> pd.DataFrame:
     """分页拉取 start 至今的全部前复权日K。
 
     注意：腾讯接口在给了 end 且范围内条数超过 count 时，返回的是【最靠近 end 的
     count 根】，所以要向前翻页（每次把 end 前移），不能向后翻。
     """
     tencent_code = ETF_POOL[code][0]
-    end = pd.Timestamp.today().strftime("%Y-%m-%d")
     rows = []
     while True:
         chunk = _fetch_chunk(tencent_code, start, end)
@@ -114,14 +115,20 @@ def load_kline(code: str, refresh: bool = False) -> pd.DataFrame:
     """
     DATA_DIR.mkdir(exist_ok=True)
     cache = DATA_DIR / f"{code}.csv"
-    today = pd.Timestamp.today().strftime("%Y-%m-%d")
+    now = market_now()
+    cutoff = completed_through(now)
     if cache.exists() and not refresh:
         df = pd.read_csv(cache, dtype={"date": str})
-        # 缓存锚定日 = 写入当天（用文件修改日期判断）
-        mtime = pd.Timestamp(cache.stat().st_mtime, unit="s").strftime("%Y-%m-%d")
-        if mtime == today:
-            return df.reset_index(drop=True)
-    df = _fetch_remote(code, _START)
+        saved = pd.Timestamp(cache.stat().st_mtime, unit="s", tz="UTC").tz_convert(MARKET_TZ)
+        # 若文件在末日收盘前写入过，始终丢掉其中的盘中 K 线。
+        df = df[df["date"] <= min(cutoff, completed_through(saved))]
+        if completed_through(saved) == cutoff and not df.empty:
+            if cutoff < now.strftime("%Y-%m-%d") or df["date"].max() == cutoff:
+                return df.reset_index(drop=True)
+    df = _fetch_remote(code, _START, cutoff)
+    df = df[df["date"] <= cutoff]
+    if df.empty:
+        raise RuntimeError(f"{code} 未获取到已收盘的日线")
     df.to_csv(cache, index=False)
     return df.reset_index(drop=True)
 

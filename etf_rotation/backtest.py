@@ -13,9 +13,10 @@ k>1 时同理：挑战者须超过最弱持仓该边际才能挤入。
 """
 import numpy as np
 import pandas as pd
-from pathlib import Path
 
 from factors import Params
+from market_data import session_prices
+from premium_data import premium_blocks, premium_history
 
 
 def _need_switch(best: str, best_score: float, holding: str, hold_score: float,
@@ -153,12 +154,11 @@ def _target_weights(row: pd.Series, holdings: dict, ma_ok: dict,
 
 
 def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
-                 start: str = "2019-01-01") -> dict:
+                 start: str = "2019-01-01", stop_by_date: pd.Series = None) -> dict:
+    """Run one portfolio path. An optional stop schedule applies at each close."""
     dates = scores.index
-    # 并集日历下标的未上市/停牌日为 NaN：上市后 ffill 补齐（停牌按价格不变处理），
-    # 上市前保持 NaN（该标的不可能持仓，不会参与计算）
-    opens = pd.DataFrame({c: df["open"] for c, df in panel.items()}).reindex(dates).ffill()
-    closes = pd.DataFrame({c: df["close"] for c, df in panel.items()}).reindex(dates).ffill()
+    executable, opens, closes = session_prices(panel, dates)
+    stop_schedule = stop_by_date.reindex(dates) if stop_by_date is not None else None
     ma_ok = None
     if params.cash_rule in ("ma", "ma_strict"):
         ma = closes.rolling(params.ma_n, min_periods=1).mean()
@@ -186,19 +186,15 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                      for c, df in panel.items()}
     premium = None
     if params.premium_limit > 0:
-        # QDII 溢价率序列（data/{code}_premium.csv，由 fetch_premium.py 生成）
-        pcols = {}
-        for c in panel:
-            f = Path(__file__).parent / "data" / f"{c}_premium.csv"
-            if f.exists():
-                pcols[c] = pd.read_csv(f, dtype={"date": str},
-                                       index_col="date")["premium"]
-        if pcols:
-            premium = pd.DataFrame(pcols).reindex(dates).ffill()
+        premium, _ = premium_history(panel, dates, estimate_history=True)
 
     # 当日可选标的 ≥2 才构成有效轮动池（z-score 至少需要2个样本）
     valid = scores.index[scores.notna().sum(axis=1) >= 2]
-    start_pos = max(dates.searchsorted(start), dates.searchsorted(valid[0]) + 1)
+    if valid.empty:
+        raise ValueError("回测期间没有至少两只有效标的的交易日")
+    start_pos = max(dates.searchsorted(start), dates.searchsorted(valid[0]))
+    if start_pos == len(dates):
+        raise ValueError("回测起始日超过行情范围")
 
     holdings: dict = {}   # code -> 实际漂移权重
     nav = 1.0
@@ -212,6 +208,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
     peaks = {}            # code -> 持仓期最高收盘（移动止损用）
     entry_px = {}         # code -> 建仓开盘价（浮盈收紧止损用）
     banned = {}           # code -> 冷却截止的日期下标
+    stop_pending = set()
 
     for i in range(start_pos, len(dates)):
         d = dates[i]
@@ -238,9 +235,15 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                     if max_dev <= params.reb_band:
                         do_trade = False
             if do_trade:
-                turnover = sum(abs(pending.get(c, 0) - holdings.get(c, 0))
-                               for c in set(pending) | set(holdings))
-                if turnover > 1e-9:
+                changes = {c: abs(pending.get(c, 0) - holdings.get(c, 0))
+                           for c in set(pending) | set(holdings)}
+                turnover = sum(changes.values())
+                # Recompute the basket at the next close if an order cannot execute.
+                if turnover <= 1e-9:
+                    if pending_ex is not None:
+                        last_ex = pending_ex
+                elif all(change <= 1e-9 or pd.notna(executable.at[d, c])
+                         for c, change in changes.items()):
                     nav *= 1 - params.commission * turnover
                     for c in sorted(set(pending) | set(holdings)):
                         old, new = holdings.get(c, 0), pending.get(c, 0)
@@ -253,6 +256,9 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                             trades.append((d, "卖出", c, opens.at[d, c], old, nav))
                             peaks.pop(c, None)
                             entry_px.pop(c, None)
+                            if c in stop_pending:
+                                stop_pending.remove(c)
+                                banned[c] = i + params.stop_cd - 1
                             if c in entry_nav:
                                 round_trips.append(nav / entry_nav.pop(c) - 1)
                         elif new > old + 1e-6:
@@ -275,8 +281,11 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                 holdings = {c: v / tot for c, v in vals.items()}
         cash_idx.append(max(0.0, 1.0 - sum(holdings.values())))
         # ---- 收盘：移动止损检查（触发则次日开盘清仓并进入冷却）----
-        stopped = set()
-        if (params.stop_pct > 0 or params.atr_mult > 0
+        basic_stop = params.stop_pct
+        if stop_schedule is not None and pd.notna(stop_schedule.iat[i]):
+            basic_stop = float(stop_schedule.iat[i])
+        stopped = stop_pending.copy()
+        if (basic_stop > 0 or params.atr_mult > 0
                 or params.atr_mult_map or platforms is not None):
             for c in holdings:
                 peaks[c] = max(peaks.get(c, closes.at[d, c]), closes.at[d, c])
@@ -284,7 +293,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                 in_profit = params.profit_trigger > 0 and c in entry_px and \
                     peaks[c] / entry_px[c] - 1 >= params.profit_trigger
                 # 浮盈收紧止损：峰值收益 ≥ profit_trigger 后改用 profit_stop 止损线
-                stop_c = params.profit_stop if in_profit else params.stop_pct
+                stop_c = params.profit_stop if in_profit else basic_stop
                 lines = []
                 if stop_c > 0:
                     lines.append(peaks[c] * (1 - stop_c))
@@ -306,7 +315,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                         hit = True
                 if hit:
                     stopped.add(c)
-                    banned[c] = i + params.stop_cd
+                    stop_pending.add(c)
         cur_holdings = holdings
         if stopped:
             if params.stop_sell_all:
@@ -325,11 +334,8 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                 exclude = {c for c, until in banned.items() if i < until} | stopped
                 no_buy = set()
                 if premium is not None:
-                    # 溢价超限的 QDII 禁止新买入（持仓不强卖，等溢价回落）
-                    no_buy = {c for c in row.index
-                              if c in premium.columns
-                              and not pd.isna(premium[c].iat[i])
-                              and premium[c].iat[i] > params.premium_limit}
+                    no_buy = premium_blocks(premium.iloc[i].reindex(row.index),
+                                            params.premium_limit)
                 pending = _target_weights(row, cur_holdings, ma_row, params,
                                           exclude, no_buy)
                 ex = 1.0
@@ -343,7 +349,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
                         if realized > 0:
                             ex = min(1.0, params.vol_target / realized)
                     ex = round(ex * 4) / 4.0
-                    pending = {c: w * ex for c, w in pending.items()}
+                    pending = {c: w * ex for c, w in pending.items() if w * ex > 0}
                 pending_ex = ex
                 if (params.weight_mode != "equal"
                         and set(pending) == set(holdings)):
@@ -376,6 +382,7 @@ def run_backtest(scores: pd.DataFrame, panel: dict, params: Params,
         trades, columns=["date", "action", "code", "price", "weight", "nav"])
     return {"nav": nav_s, "trades": trades_df, "cash": cash_s,
             "round_trips": round_trips,
+            "premium_coverage": premium.iloc[start_pos:].notna().sum().to_dict() if premium is not None else {},
             "metrics": _metrics(nav_s, round_trips, trades_df, cash_s)}
 
 

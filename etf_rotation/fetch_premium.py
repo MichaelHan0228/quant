@@ -1,10 +1,10 @@
 """拉取 QDII ETF 溢价率历史：腾讯不复权收盘价 / 天天基金单位净值 - 1。
 
-QDII ETF 净值每晚公布（T 日净值 T 日晚间可得），实盘可用 IOPV 实时替代；
-回测用 T 日净值对 T 日收盘，属轻微口径简化（常规做法）。
+天天基金历史接口提供净值归属日。记录采集时刻作为最早可验证的可用时间，
+重复刷新保留已验证的时间戳。
 
 用法: python fetch_premium.py [代码...]   （默认 513100）
-输出: data/{code}_premium.csv  (date, close_raw, nav, premium)
+输出: data/{code}_premium.csv  (date, close_raw, nav, premium, available_at, availability_source)
 """
 import json
 import re
@@ -12,10 +12,13 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import pandas as pd
 
-DATA_DIR = Path(__file__).parent / "data"
+from market_data import MARKET_TZ, completed_through, market_now
+from premium_data import DATA_DIR, parse_available_at
+
 
 
 def _get(url: str, encoding: str = "utf-8") -> str:
@@ -33,7 +36,8 @@ def _get(url: str, encoding: str = "utf-8") -> str:
 
 def _raw_kline(tencent_code: str, start: str = "2013-01-01") -> pd.DataFrame:
     """腾讯不复权日K（溢价必须用不复权价对净值）。"""
-    end = pd.Timestamp.today().strftime("%Y-%m-%d")
+    cutoff = completed_through(market_now())
+    end = cutoff
     rows = []
     while True:
         url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?"
@@ -47,7 +51,8 @@ def _raw_kline(tencent_code: str, start: str = "2013-01-01") -> pd.DataFrame:
             break
         end = (pd.Timestamp(chunk[0][0]) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
         time.sleep(0.3)
-    df = pd.DataFrame([r[:2] for r in rows], columns=["date", "close_raw"])
+    df = pd.DataFrame([(r[0], r[2]) for r in rows if r[0] <= cutoff],
+                      columns=["date", "close_raw"])
     return df.drop_duplicates(subset="date").sort_values("date").reset_index(drop=True)
 
 
@@ -58,22 +63,11 @@ def _unit_nav(code: str) -> pd.DataFrame:
     if not m:
         raise RuntimeError(f"{code} 净值数据解析失败")
     rows = json.loads(m.group(1))
-    df = pd.DataFrame({"date": [pd.Timestamp(r["x"], unit="ms").strftime("%Y-%m-%d")
+    df = pd.DataFrame({"date": [pd.Timestamp(r["x"], unit="ms", tz="UTC")
+                                .tz_convert(MARKET_TZ).strftime("%Y-%m-%d")
                                 for r in rows],
                        "nav": [float(r["y"]) for r in rows]})
     return df.drop_duplicates(subset="date").sort_values("date").reset_index(drop=True)
-
-
-def _split_adjust(s: pd.Series) -> pd.Series:
-    """份额拆分/合并调整：相邻值比值超出 [0.7, 1.43]（日净值/价格不可能单日 ±30%）
-    视为拆分事件，将之前的所有历史值按该比例缩放，使序列连续（后复权思路）。"""
-    vals = s.values.astype(float).copy()
-    factor = 1.0
-    for t in range(len(vals) - 1, 0, -1):
-        r = vals[t] / vals[t - 1] if vals[t - 1] else 1.0
-        if r < 0.7 or r > 1.43:
-            vals[:t] *= r   # t-1 及之前缩放到 t 的拆分后口径
-    return pd.Series(vals, index=s.index)
 
 
 def fetch_premium(code: str) -> pd.DataFrame:
@@ -82,18 +76,43 @@ def fetch_premium(code: str) -> pd.DataFrame:
     nav = _unit_nav(code)
     df = px.merge(nav, on="date", how="inner")
     df["close_raw"] = df["close_raw"].astype(float)
-    df = df.sort_values("date").reset_index(drop=True)
-    # 拆分调整（价格与净值的拆分生效日常差几天，各自独立调整后再对齐）
-    df["close_raw"] = _split_adjust(df["close_raw"])
-    df["nav"] = _split_adjust(df["nav"])
+    df = df.loc[(df["close_raw"] > 0) & (df["nav"] > 0)].sort_values("date")
+    if df.empty:
+        raise RuntimeError(f"{code} 未找到同日的收盘价及净值")
     df["premium"] = df["close_raw"] / df["nav"] - 1
-    # 残余脏数据兜底：|溢价|>50% 视为错误置 NaN（引擎按缺失 ffill）
-    df.loc[df["premium"].abs() > 0.5, "premium"] = float("nan")
-    df["premium"] = df["premium"].ffill()
-    out = df[["date", "close_raw", "nav", "premium"]]
+    df["available_at"] = market_now().isoformat()
+    df["availability_source"] = "backfill"
     DATA_DIR.mkdir(exist_ok=True)
     path = DATA_DIR / f"{code}_premium.csv"
-    out.to_csv(path, index=False)
+    columns = ["date", "close_raw", "nav", "premium", "available_at"]
+    if path.exists():
+        old = pd.read_csv(path, dtype={"date": str}, float_precision="round_trip")
+        if {"date", "premium", "available_at"} <= set(old):
+            # 保留旧快照，历史修订只从新版本被观测到的时点起生效。
+            seen_at = parse_available_at(old["available_at"])
+            current = old.assign(seen_at=seen_at).dropna(subset=["seen_at"])
+            current = current.sort_values("seen_at").drop_duplicates("date", keep="last").set_index("date")
+            aligned = current.reindex(index=df["date"], columns=["close_raw", "nav"])
+            unchanged = ((df["close_raw"].to_numpy() == aligned["close_raw"].to_numpy()) &
+                         (df["nav"].to_numpy() == aligned["nav"].to_numpy()))
+            df = df.loc[~unchanged]
+            if "availability_source" not in old:
+                if {"close_raw", "nav"} <= set(old):
+                    old["availability_source"] = "observed"
+                    old.loc[seen_at.eq(seen_at.min()), "availability_source"] = "backfill"
+                else:
+                    old["availability_source"] = "published"
+            df = df.assign(availability_source="observed")
+            df = pd.concat([old, df], ignore_index=True)
+    columns.append("availability_source")
+    out = df[columns].sort_values(["date", "available_at"])
+    with NamedTemporaryFile(dir=path.parent, delete=False, suffix=".tmp") as tmp:
+        temp_path = Path(tmp.name)
+    try:
+        out.to_csv(temp_path, index=False)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
     print(f"{code}: {out['date'].iloc[0]} ~ {out['date'].iloc[-1]}, {len(out)} 天, "
           f"溢价率 min={out['premium'].min():.2%} max={out['premium'].max():.2%} "
           f"均值={out['premium'].mean():.2%}, >3%天数={(out['premium'] > 0.03).sum()}")

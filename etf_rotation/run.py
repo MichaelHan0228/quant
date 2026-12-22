@@ -24,7 +24,6 @@
   python run.py signal 512890,511260              # 传入当前持仓看今日信号（支持逗号多持仓）
 """
 import argparse
-from pathlib import Path
 import sys
 
 import numpy as np
@@ -33,6 +32,8 @@ import pandas as pd
 from backtest import _target_weights, run_backtest
 from data import ETF_POOL, load_panel
 from factors import Params, composite_scores, factor_matrices
+from market_data import market_now, signal_session_issue
+from premium_data import MAX_AGE, QDII_CODES, premium_blocks, premium_history
 from report import print_metrics, print_trades, save_report
 from sweep import run_sweep
 
@@ -130,6 +131,11 @@ def cmd_backtest(args):
     panel, dates, scores = _panel_and_scores(params, codes)
     print("因子计算完成，开始回测...")
     result = run_backtest(scores, panel, params, start=args.start)
+    if params.premium_limit > 0:
+        print("历史溢价优先使用已知时点，首次回填记录按净值归属日后第 2 个交易日收盘估算。")
+        for code in sorted(set(panel) & QDII_CODES):
+            known = result["premium_coverage"][code]
+            print(f"{code} 有效溢价覆盖 {known}/{len(result['nav'])} 日，缺数日禁新开仓")
     print_metrics(result["metrics"])
     print_trades(result["trades"])
     save_report(result)
@@ -158,6 +164,8 @@ def cmd_signal(args):
     valid_rows = scores[scores.notna().sum(axis=1) >= 2]
     last = valid_rows.iloc[-1].dropna()
     date = valid_rows.index[-1]
+    now = market_now()
+    session_issue = signal_session_issue(last_dates.values(), now, score_date=date)
 
     # 解析持仓（支持逗号分隔多持仓及可选权重 '512890:0.375,511260:0.375'）
     holdings = {}
@@ -180,20 +188,9 @@ def cmd_signal(args):
     no_buy = set()
     prem_info = {}
     if params.premium_limit > 0:
-        data_dir = Path(__file__).parent / "data"
-        for c in last.index:
-            f = data_dir / f"{c}_premium.csv"
-            if f.exists():
-                pdf = pd.read_csv(f, dtype={"date": str}).dropna(subset=["premium"])
-                pdf = pdf[pdf["date"] <= str(date)].sort_values("date")
-                if not pdf.empty:
-                    p_date = str(pdf["date"].iloc[-1])
-                    p_val = float(pdf["premium"].iloc[-1])
-                    prem_info[c] = (p_date, p_val)
-                    lag = int((dates[dates <= date] > p_date).sum())
-                    if lag > 3:
-                        print(f"⚠️ 溢价提醒: {c}({ETF_POOL[c][1]}) 溢价数据滞后 {lag} 个交易日"
-                              f"（截至 {p_date}，最近溢价 {p_val:.2%}），建议运行 python fetch_premium.py {c}")
+        premium, recent = premium_history(last.index, dates[dates <= date], decision_at=now)
+        prem_values = premium.iloc[-1].copy()
+        prem_info = {c: (p_date, val) for c, (p_date, val, _) in recent.items()}
         if args.premium:
             for item in args.premium.split(","):
                 item = item.strip()
@@ -202,10 +199,17 @@ def cmd_signal(args):
                 c, val = item.split(":", 1)
                 c = c.strip()
                 if c in last.index:
-                    prem_info[c] = ("manual", float(val.strip()))
-        for c, (_, p_val) in prem_info.items():
-            if p_val > params.premium_limit:
-                no_buy.add(c)
+                    val = float(val.strip())
+                    if not np.isfinite(val):
+                        raise ValueError(f"{c} 的手动溢价率无效")
+                    prem_info[c] = ("manual", val)
+                    prem_values[c] = val
+        no_buy = premium_blocks(prem_values, params.premium_limit)
+        for c in set(last.index) & QDII_CODES:
+            if pd.isna(prem_values[c]):
+                lag = recent[c][2] if c in recent else None
+                detail = f"滞后 {lag} 个交易日（上限 {MAX_AGE}）" if lag is not None else "缺少可用数据"
+                print(f"⚠️ 溢价提醒: {c} {detail}，新开仓待确认")
 
     statuses = []
     for c in last.index:
@@ -271,7 +275,9 @@ def cmd_signal(args):
     print(f"\n信号：当前持仓 [{_fmt(holdings)}] → 目标持仓 [{_fmt(target)}]")
     same_names = bool(holdings) and set(target) == set(holdings)
     same_tier = abs(sum(target.values()) - sum(holdings.values())) < 0.05
-    if same_names and same_tier:
+    if session_issue:
+        print(f"      {session_issue}，本次仅预览。")
+    elif same_names and same_tier:
         print("      无需调仓（成分与总仓位档位未变，允许持仓权重自然漂移）")
     else:
         diff = [c for c in sorted(set(target) | set(holdings))

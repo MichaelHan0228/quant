@@ -9,12 +9,14 @@
 """
 import os
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from backtest import run_backtest
 from factors import Params, composite_scores, factor_matrices
+from market_data import read_daily_csv
 from report import print_metrics
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -29,7 +31,7 @@ START = "2014-01-01"
 def load_panel(codes) -> dict:
     panel = {}
     for code in codes:
-        df = pd.read_csv(os.path.join(DATA_DIR, f"{code}.csv"), dtype={"date": str})
+        df = read_daily_csv(Path(DATA_DIR) / f"{code}.csv")
         panel[code] = df.set_index("date")
         print(f"  {code}: {df['date'].iloc[0]} ~ {df['date'].iloc[-1]}, {len(df)} 根")
     return panel
