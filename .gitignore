@@ -19,3 +19,8 @@ etf_rotation/output/
 
 # etf_rotation 实盘运行状态（本机持仓峰值/冷却期，不入库）
 etf_rotation/state_qmt.json
+
+# dividend_ma160 回测产出与实盘状态（不入库）
+dividend_ma160/output/
+dividend_ma160/data_qmt/
+dividend_ma160/state_qmt.json
